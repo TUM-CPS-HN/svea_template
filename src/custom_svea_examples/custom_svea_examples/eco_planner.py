@@ -308,3 +308,29 @@ def plan(s0: float, v0: float, goal_s: float, lights: Sequence[Light],
         if p is not None and (best is None or p.cost < best.cost):
             best = p
     return best
+
+
+# --------------------------------------------------------------------------
+# 5. Run the planner in its own process (used by the ROS node)
+# --------------------------------------------------------------------------
+
+def planner_worker(conn, cfg: PlannerConfig, waypoints, corner_radius, a_lat_max):
+    """Loop in a separate process: receive a job, send back a Plan (or None).
+
+    Solving can take ~0.1-1 s; doing it in another process means the car's
+    control loop never has to wait for it.
+    """
+    from custom_svea_examples.lap_path import LapPath
+    path = LapPath(waypoints, corner_radius=corner_radius, v_max=cfg.v_max,
+                   a_lat_max=a_lat_max)
+    while True:
+        job = conn.recv()
+        if job is None:
+            return
+        job_id, s0, v0, goal, lights = job
+        try:
+            p = plan(s0, v0, goal, [Light(*l) for l in lights], cfg,
+                     speed_limit=path.speed_limit)
+        except Exception:          # never let the worker die
+            p = None
+        conn.send((job_id, p))
