@@ -1,0 +1,255 @@
+{
+  "configById": {
+    "3D!eco": {
+      "layers": {
+        "845139cb-26bc-40b3-8161-8ab60af4baf5": {
+          "visible": true,
+          "frameLocked": true,
+          "label": "Grid",
+          "instanceId": "845139cb-26bc-40b3-8161-8ab60af4baf5",
+          "layerId": "foxglove.Grid",
+          "size": 15,
+          "divisions": 15,
+          "lineWidth": 1,
+          "color": "#248eff40",
+          "position": [
+            0,
+            0,
+            0
+          ],
+          "rotation": [
+            0,
+            0,
+            0
+          ],
+          "order": 1
+        }
+      },
+      "cameraState": {
+        "perspective": true,
+        "distance": 32,
+        "phi": 0.5,
+        "thetaOffset": 90,
+        "targetOffset": [
+          8.9,
+          5.8,
+          0
+        ],
+        "target": [
+          0,
+          0,
+          0
+        ],
+        "targetOrientation": [
+          0,
+          0,
+          0,
+          1
+        ],
+        "fovy": 45,
+        "near": 0.5,
+        "far": 5000
+      },
+      "followMode": "follow-none",
+      "followTf": "map",
+      "scene": {
+        "enableStats": false,
+        "meshUpAxis": "y_up",
+        "transforms": {
+          "lineWidth": 0
+        }
+      },
+      "transforms": {
+        "frame:svea_a/base_link": {
+          "visible": true
+        }
+      },
+      "topics": {
+        "/map": {
+          "visible": true
+        },
+        "/svea_a/eco_drive/lap_path": {
+          "visible": true,
+          "lineWidth": 0.04,
+          "gradient": [
+            "#9e9e9eff",
+            "#9e9e9eff"
+          ]
+        },
+        "/svea_a/past_path": {
+          "visible": true,
+          "lineWidth": 0.08,
+          "gradient": [
+            "#3333ffff",
+            "#3333ffff"
+          ]
+        },
+        "/svea_a/path_plan": {
+          "visible": true,
+          "lineWidth": 0.15,
+          "gradient": [
+            "#00c853ff",
+            "#00c85340"
+          ]
+        },
+        "/light_a/light_marker": {
+          "visible": true
+        },
+        "/light_b/light_marker": {
+          "visible": true
+        },
+        "/light_c/light_marker": {
+          "visible": true
+        },
+        "/light_d/light_marker": {
+          "visible": true
+        },
+        "/svea_a/viz_lidar_rays": {
+          "visible": false
+        },
+        "/svea_a/viz_edges": {
+          "visible": false
+        },
+        "/svea_a/scan": {
+          "visible": false
+        }
+      },
+      "publish": {
+        "type": "point",
+        "poseTopic": "/move_base_simple/goal",
+        "pointTopic": "/clicked_point",
+        "poseEstimateTopic": "/initialpose",
+        "poseEstimateXDeviation": 0.5,
+        "poseEstimateYDeviation": 0.5,
+        "poseEstimateThetaDeviation": 0.26179939
+      },
+      "imageMode": {}
+    },
+    "Plot!ecospeed": {
+      "paths": [
+        {
+          "value": "/svea_a/eco_drive/v_plan.data",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "label": "planned speed"
+        },
+        {
+          "value": "/svea_a/eco_drive/v_actual.data",
+          "enabled": true,
+          "timestampMethod": "receiveTime",
+          "label": "actual speed"
+        },
+        {
+          "value": "/svea_a/eco_drive/v_cmd.data",
+          "enabled": false,
+          "timestampMethod": "receiveTime",
+          "label": "command sent"
+        }
+      ],
+      "minYValue": 0,
+      "maxYValue": 1.5,
+      "showXAxisLabels": true,
+      "showYAxisLabels": true,
+      "showLegend": true,
+      "legendDisplay": "top",
+      "showPlotValuesInLegend": true,
+      "isSynced": true,
+      "xAxisVal": "timestamp",
+      "followingViewWidth": 40,
+      "foxglovePanelTitle": "Speed [m/s]"
+    },
+    "Indicator!ecosafe": {
+      "path": "/svea_a/eco_drive/on_red.data",
+      "style": "background",
+      "fallbackColor": "#2e7d32",
+      "fallbackLabel": "SAFE: not on a red light",
+      "rules": [
+        {
+          "operator": "=",
+          "rawValue": "true",
+          "color": "#d32f2f",
+          "label": "ON A LIGHT THAT IS NOT GREEN"
+        }
+      ],
+      "foxglovePanelTitle": "Safety check"
+    },
+    "RawMessages!ecostatus": {
+      "diffEnabled": false,
+      "diffMethod": "custom",
+      "diffTopicPath": "",
+      "showFullMessageForDiff": false,
+      "topicPath": "/svea_a/eco_drive/status.data",
+      "foxglovePanelTitle": "What the planner is doing"
+    },
+    "RawMessages!ecolighta": {
+      "diffEnabled": false,
+      "diffMethod": "custom",
+      "diffTopicPath": "",
+      "showFullMessageForDiff": false,
+      "topicPath": "/light_a/state.data",
+      "foxglovePanelTitle": "light_a"
+    },
+    "RawMessages!ecolightb": {
+      "diffEnabled": false,
+      "diffMethod": "custom",
+      "diffTopicPath": "",
+      "showFullMessageForDiff": false,
+      "topicPath": "/light_b/state.data",
+      "foxglovePanelTitle": "light_b"
+    },
+    "RawMessages!ecolightc": {
+      "diffEnabled": false,
+      "diffMethod": "custom",
+      "diffTopicPath": "",
+      "showFullMessageForDiff": false,
+      "topicPath": "/light_c/state.data",
+      "foxglovePanelTitle": "light_c"
+    },
+    "RawMessages!ecolightd": {
+      "diffEnabled": false,
+      "diffMethod": "custom",
+      "diffTopicPath": "",
+      "showFullMessageForDiff": false,
+      "topicPath": "/light_d/state.data",
+      "foxglovePanelTitle": "light_d"
+    }
+  },
+  "globalVariables": {},
+  "userNodes": {},
+  "playbackConfig": {
+    "speed": 1
+  },
+  "layout": {
+    "direction": "row",
+    "first": "3D!eco",
+    "splitPercentage": 58,
+    "second": {
+      "direction": "column",
+      "splitPercentage": 45,
+      "first": "Plot!ecospeed",
+      "second": {
+        "direction": "column",
+        "splitPercentage": 25,
+        "first": "Indicator!ecosafe",
+        "second": {
+          "direction": "column",
+          "splitPercentage": 40,
+          "first": "RawMessages!ecostatus",
+          "second": {
+            "direction": "row",
+            "first": {
+              "direction": "row",
+              "first": "RawMessages!ecolighta",
+              "second": "RawMessages!ecolightb"
+            },
+            "second": {
+              "direction": "row",
+              "first": "RawMessages!ecolightc",
+              "second": "RawMessages!ecolightd"
+            }
+          }
+        }
+      }
+    }
+  }
+}

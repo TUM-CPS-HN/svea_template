@@ -134,6 +134,10 @@ class PlannerConfig:
     # how many extra green cycles we are willing to wait at each light
     max_wait_cycles: int = 1
 
+    # True: stop exactly at the goal. False: just keep driving (used when
+    # re-planning while moving and the goal is still far away)
+    stop_at_goal: bool = True
+
 
 @dataclass
 class Plan:
@@ -186,27 +190,34 @@ def _solve(s0, v0, goal_s, lights, chosen, cfg, speed_limit) -> Optional[Plan]:
         opti.subject_to(v <= cfg.v_max)
     else:
         # speed limit depends on WHERE the car is (slower in corners)
-        grid = np.arange(s0 - 1.0, goal_s + 1.0, 0.05)
+        far = max(goal_s, s0 + cfg.v_max * cfg.horizon)
+        grid = np.arange(s0 - 1.0, far + 1.0, 0.05)
         vlim = ca.interpolant("vlim", "bspline", [grid],
                               np.minimum(cfg.v_max, speed_limit(grid)))
         for k in range(N + 1):
             opti.subject_to(v[k] <= vlim(s[k]))
 
-    # end at the goal
-    opti.subject_to(s <= goal_s)
-    opti.subject_to(s[N] == goal_s)
+    # end at the goal (or, when re-planning on the move, just keep driving)
+    if cfg.stop_at_goal:
+        opti.subject_to(s <= goal_s)
+        opti.subject_to(s[N] == goal_s)
 
     # traffic lights
     for light, (g0, g1) in zip(lights, chosen):
+        already_green = g0 <= 0.0
         g0, g1 = g0 + cfg.margin_start, g1 - cfg.margin_end
         if g1 <= g0:
             return None
         # step index at/after g0 and at/before g1 (always the safe side)
         k0, k1 = math.ceil(g0 / dt), math.floor(g1 / dt)
-        if k1 > N:
-            return None
-        if g0 > 0 and k0 <= N:
-            opti.subject_to(s[k0] + cfg.car_front + cfg.stop_gap <= light.s)
+        if k0 > N:
+            return None                    # green starts after the horizon
+        k1 = min(k1, N)                    # crossing earlier is still safe
+        if not already_green and k0 <= N:
+            # stop point before the light; if the car already rolled a bit past
+            # it, just don't move further until green
+            stop_point = max(light.s - cfg.car_front - cfg.stop_gap, s0)
+            opti.subject_to(s[k0] <= stop_point)
         opti.subject_to(s[k1] - cfg.car_rear >= light.s)
 
     # score
@@ -216,8 +227,9 @@ def _solve(s0, v0, goal_s, lights, chosen, cfg, speed_limit) -> Optional[Plan]:
     opti.minimize(cfg.w_energy * energy + cfg.w_jerk * jerk + cfg.w_time * remaining)
 
     # starting guess for the solver: drive steadily to the goal
-    opti.set_initial(s, np.linspace(s0, goal_s, N + 1))
-    opti.set_initial(v, (goal_s - s0) / cfg.horizon)
+    end_guess = goal_s if cfg.stop_at_goal else s0 + 0.5 * cfg.v_max * cfg.horizon
+    opti.set_initial(s, np.linspace(s0, end_guess, N + 1))
+    opti.set_initial(v, (end_guess - s0) / cfg.horizon)
 
     opti.solver("ipopt", {"ipopt.print_level": 0, "print_time": 0,
                           "ipopt.sb": "yes", "ipopt.max_iter": 500})
@@ -268,6 +280,10 @@ def plan(s0: float, v0: float, goal_s: float, lights: Sequence[Light],
     """
     cfg = cfg or PlannerConfig()
 
+    # measured speed can be a bit noisy: never start above the allowed speed
+    v_cap = cfg.v_max if speed_limit is None else min(cfg.v_max, float(speed_limit(s0)))
+    v0 = float(np.clip(v0, 0.0, v_cap))
+
     # only lights whose front bumper hasn't reached them, and before the goal
     ahead = sorted((l for l in lights if s0 + cfg.car_front < l.s < goal_s),
                    key=lambda l: l.s)
@@ -277,7 +293,8 @@ def plan(s0: float, v0: float, goal_s: float, lights: Sequence[Light],
                                  cfg, speed_limit)
     options = []
     for light, t_min in zip(ahead, earliest):
-        ok = [w for w in light.windows if w[1] - cfg.margin_end >= t_min]
+        ok = [w for w in light.windows
+              if w[1] - cfg.margin_end >= t_min and w[0] + cfg.margin_start < cfg.horizon]
         options.append(ok[:1 + cfg.max_wait_cycles])
     if any(len(o) == 0 for o in options):
         return None
