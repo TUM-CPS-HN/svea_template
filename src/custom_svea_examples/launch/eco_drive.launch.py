@@ -23,6 +23,7 @@ LIGHT_STAGGER = [0.0, 4.0, 3.0, 5.0]
 
 @launch_this
 def main(
+    is_sim: bool = True,
     use_foxglove: bool = True,
     initial_pose_x: float = 0.6,      # on the first leg of the lap
     initial_pose_y: float = 0.73,
@@ -31,31 +32,34 @@ def main(
     w_time: float = 0.01,
 ):
     bl = BetterLaunch()
-    name = "svea_a"
+    name = "svea_a" if is_sim else "self"
 
     if use_foxglove:
         bl.include("foxglove_bridge", "foxglove_bridge_launch.xml")
 
     bl.include("custom_svea_core", "svea_tum.launch.py",
                name=name,
-               is_sim=True,
+               is_sim=is_sim,
                is_indoor=True,
                map_name=MAP_NAME,
                initial_pose_x=initial_pose_x,
                initial_pose_y=initial_pose_y,
                initial_pose_a=initial_pose_a)
 
+    node_params = {
+        "points": points,
+        "light_names": [n for n, _, _ in LIGHTS],
+        "light_positions": [c for _, x, y in LIGHTS for c in (x, y)],
+        "is_sim": is_sim,
+        "w_time": w_time,
+    }
+    if is_sim:
+        node_params["localization/base_frame"] = f"{name}/base_link"
+
     with bl.group(name):
         bl.node("custom_svea_examples", "eco_drive.py",
                 name="eco_drive",
-                params={
-                    "points": points,
-                    "light_names": [n for n, _, _ in LIGHTS],
-                    "light_positions": [c for _, x, y in LIGHTS for c in (x, y)],
-                    "is_sim": True,
-                    "w_time": w_time,
-                    "localization/base_frame": f"{name}/base_link",
-                })
+                params=node_params)
 
     for (light, x, y), delay in zip(LIGHTS, LIGHT_STAGGER):
         bl.sleep(delay)

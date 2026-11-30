@@ -5,17 +5,14 @@
 
 What is simulated
 -----------------
-* The car: simple bicycle model (same idea as custom_svea_core/models/bicycle.py),
-  steered along the Floor 2 lap with pure pursuit. Its speed follows the
-  planner's speed, with a small correction if it falls behind/ahead of the plan.
-* The traffic lights: they behave like scripts/traffic_light.py, including that
-  they only check the clock 10 times a second (so each phase runs a bit long).
-* The planner: every 2 s it re-plans from the car's ACTUAL position and speed
-  and the lights' CURRENT state and time left, just like a ROS node would.
-* A safety monitor: every 0.02 s it checks that whenever any part of the car is
-  on a light's position, that light is green.
-
-For comparison it also runs the OLD behaviour (constant 0.8 m/s, lights ignored).
+* The car: Bicycle4DWithESC dynamics (wheelbase 0.32 m, ESC lag 0.1 s), steered
+  along the 4 Floor 2 corner waypoints using the exact straight-leg Pure Pursuit
+  switching logic from pure_pursuit.py (0.55 m corner threshold, Lfc=0.6, k=0.1).
+* The traffic lights: match scripts/traffic_light.py (10 Hz clock tick).
+* The MPC planner: re-plans every 1 s along the unfolded 4-side perimeter s from
+  the car's actual state and the lights' current state + time_left.
+* Safety monitor: checks every 0.02 s that whenever any part of the car overlaps
+  a light's position, that light is green.
 """
 
 import math
@@ -38,12 +35,16 @@ from custom_svea_examples.lap_path import LapPath  # noqa: E402
 
 OUT = sys.argv[1] if len(sys.argv) > 1 else "."
 
-SIM_DT = 0.02          # [s] simulation step
-REPLAN_EVERY = 2.0     # [s]
-LOOKAHEAD_LIGHTS = 15.0  # [m] only plan for lights this close
-WHEELBASE = 0.32       # [m] (bicycle.py)
+SIM_DT = 0.02                   # [s] simulation step
+REPLAN_EVERY = 1.0              # [s] matches eco_drive.py
+LOOKAHEAD_LIGHTS = 20.0         # [m] matches eco_drive.py
+SWITCH_DIST = 0.55              # [m] matches pure_pursuit.py
+PP_LFC = 0.6                    # [m] PurePursuitController.Lfc
+PP_K = 0.1                      #     PurePursuitController.k
+PP_L = 0.324                    # [m] PurePursuitController.L
+WHEELBASE = 0.32                # [m] Bicycle4D.L
 MAX_STEER = math.radians(40)
-ESC_TAU = 0.1          # [s] speed response lag (bicycle.py)
+ESC_TAU = 0.1                   # [s] Bicycle4DWithESC.TAU
 
 CFG = PlannerConfig(horizon=30.0, w_time=0.01)
 
@@ -56,8 +57,6 @@ LIGHT_SETUP = [  # name, map position, state at t=0, seconds left at t=0
 ]
 
 
-# ------------------------------------------------------- simulated light --
-
 class SimLight:
     """Copy of traffic_light.py's timing logic."""
     NEXT = {'Rd': 'YG', 'YG': 'Gr', 'Gr': 'YR', 'YR': 'Rd'}
@@ -65,28 +64,19 @@ class SimLight:
 
     def __init__(self, name, s, state, time_left):
         self.name, self.s, self.state = name, s, state
-        self.t0 = time_left - self.DUR[state]     # when this phase began
+        self.t0 = time_left - self.DUR[state]
         self.time_left = time_left
 
     def tick(self, now):
-        """Called at 10 Hz like the ROS node's timer."""
         self.time_left = self.t0 + self.DUR[self.state] - now
         if self.time_left <= 0:
             self.state = self.NEXT[self.state]
-            self.t0 = now                          # starts at the tick -> small delay
+            self.t0 = now
             self.time_left = self.DUR[self.state]
 
 
-# ------------------------------------------------------------ simulation --
-
-def project_near(path, x, y, s_prev):
-    """Arc length closest to (x, y), searching near the previous value."""
-    cand = np.arange(s_prev - 0.5, s_prev + 1.5, 0.01)
-    px, py = path.xy(cand)
-    return float(cand[np.argmin((px - x) ** 2 + (py - y) ** 2)])
-
-
-def run(path, s_start, goal, use_planner=True, constant_speed=0.8):
+def run(path, x_init, y_init, yaw_init, goal, use_planner=True, constant_speed=0.5):
+    s_start = path.project(x_init, y_init)
     lights = []
     for name, (lx, ly), state, left in LIGHT_SETUP:
         s = path.project(lx, ly)
@@ -94,9 +84,18 @@ def run(path, s_start, goal, use_planner=True, constant_speed=0.8):
             s += path.length
         lights.append(SimLight(name, s, state, left))
 
-    x, y = path.xy(s_start)
-    yaw = float(path.yaw(s_start))
+    x, y, yaw = float(x_init), float(y_init), float(yaw_init)
     v, s_car, t = 0.0, s_start, 0.0
+
+    # Pure Pursuit 4-corner segment state (starts on side 0 -> corner 1)
+    side_idx, lap_count = 0, 0
+    curr = 1
+    goal_pt = np.array(WAYPOINTS[curr], dtype=float)
+    seg_start = np.array([x, y], dtype=float)
+    disp = goal_pt - seg_start
+    seg_len = float(np.linalg.norm(disp))
+    seg_dir = disp / seg_len
+
     current, plan_t0, next_replan, next_tick = None, 0.0, 0.0, 0.0
     n_plans, n_failed, solve_time = 0, 0, 0.0
     log = {k: [] for k in ["t", "x", "y", "yaw", "v", "v_cmd", "s"]}
@@ -104,13 +103,11 @@ def run(path, s_start, goal, use_planner=True, constant_speed=0.8):
     violations = []
 
     while t < 200.0:
-        # lights update at 10 Hz
         if t >= next_tick - 1e-9:
             for l in lights:
                 l.tick(t)
             next_tick += 0.1
 
-        # re-plan from the real situation
         if use_planner and t >= next_replan - 1e-9:
             next_replan += REPLAN_EVERY
             near = [Light(l.s, green_windows(l.state, l.time_left), l.name)
@@ -124,35 +121,51 @@ def run(path, s_start, goal, use_planner=True, constant_speed=0.8):
             if p is not None:
                 current, plan_t0 = p, t
             else:
-                n_failed += 1          # keep following the previous plan
+                n_failed += 1
 
-        # speed command
+        # Pure Pursuit 4-corner steering (exact pure_pursuit.py logic)
+        pos = np.array([x, y], dtype=float)
+        progress = max(0.0, float((pos - seg_start) @ seg_dir))
+        if seg_len - progress <= min(SWITCH_DIST, seg_len / 2.0):
+            prev_goal = goal_pt.copy()
+            side_idx = curr
+            if side_idx == 0:
+                lap_count += 1
+            curr = (side_idx + 1) % len(WAYPOINTS)
+            goal_pt = np.array(WAYPOINTS[curr], dtype=float)
+            seg_start = prev_goal
+            disp = goal_pt - seg_start
+            seg_len = float(np.linalg.norm(disp))
+            seg_dir = disp / seg_len
+            progress = max(0.0, float((pos - seg_start) @ seg_dir))
+
+        lf = PP_LFC + PP_K * v
+        target = seg_start + min(progress + lf, seg_len) * seg_dir
+        alpha = math.atan2(target[1] - y, target[0] - x) - yaw
+        steer = float(np.clip(math.atan2(2.0 * PP_L * math.sin(alpha) / lf, 1.0),
+                              -MAX_STEER, MAX_STEER))
+
+        # Speed command
         if use_planner:
             if current is None:
                 v_cmd = 0.0
             else:
                 tp = t - plan_t0
-                v_cmd = current.speed_at(tp) + 0.5 * (np.interp(tp, current.t, current.s) - s_car)
-                v_cmd = float(np.clip(v_cmd, 0.0, CFG.v_max))
+                v_plan = current.speed_at(tp)
+                s_plan = float(np.interp(tp, current.t, current.s))
+                v_ref = float(np.clip(v_plan + 0.5 * (s_plan - s_car), 0.0, CFG.v_max))
+                v_cmd = 0.0 if (v_plan < 0.02 and v_ref < 0.03) else v_ref
         else:
             v_cmd = constant_speed
 
-        # steering: pure pursuit to a point ahead on the path
-        ld = 0.5 + 0.4 * v
-        tx, ty = path.xy(s_car + ld)
-        alpha = math.atan2(ty - y, tx - x) - yaw
-        steer = float(np.clip(math.atan2(2 * WHEELBASE * math.sin(alpha), ld),
-                              -MAX_STEER, MAX_STEER))
-
-        # car model (bicycle + speed lag)
+        # Bicycle4DWithESC dynamics
         a = float(np.clip((v_cmd - v) / ESC_TAU, -2.0, 2.0))
         x += v * math.cos(yaw) * SIM_DT
         y += v * math.sin(yaw) * SIM_DT
         yaw += v / WHEELBASE * math.tan(steer) * SIM_DT
         v = max(0.0, v + a * SIM_DT)
-        s_car = project_near(path, x, y, s_car)
+        s_car = max(s_car, path.project_on_side(x, y, side_idx, lap_count, SWITCH_DIST))
 
-        # safety monitor: any part of the car on a light that isn't green?
         for l in lights:
             if l.s - CFG.car_front <= s_car <= l.s + CFG.car_rear and l.state != 'Gr':
                 violations.append((round(t, 2), l.name, l.state))
@@ -193,8 +206,6 @@ def summarise(title, r):
         print("   SAFE: the car was never on a light unless it was green")
 
 
-# ------------------------------------------------------------------ plots --
-
 def plot_timeline(r, fname, title):
     log, lights = r["log"], r["lights"]
     fig, ax = plt.subplots(2, 1, figsize=(10, 7.5), sharex=True)
@@ -208,7 +219,7 @@ def plot_timeline(r, fname, title):
         ax[0].axhspan(l.s - CFG.car_rear, l.s + CFG.car_front, color="grey", alpha=0.08)
     for t_, name, st in r["violations"][::25]:
         ax[0].plot(t_, next(l.s for l in lights if l.name == name), "rx", ms=8)
-    ax[0].set_ylabel("position along lap [m]")
+    ax[0].set_ylabel("position along 4-side lap [m]")
     ax[0].set_title(title + "  (coloured dots = light colour over time)")
     ax[1].plot(log["t"], log["v"], label="actual speed")
     ax[1].plot(log["t"], log["v_cmd"], "--", lw=0.8, label="commanded speed")
@@ -225,7 +236,8 @@ def animate(path, r, fname, every=0.5):
 
     fig, (axm, axv) = plt.subplots(1, 2, figsize=(12, 5.5),
                                    gridspec_kw={"width_ratios": [1.2, 1]})
-    axm.plot(path.x, path.y, color="lightgrey", lw=6, zorder=0)
+    closed = np.vstack([path.corners, path.corners[0]])
+    axm.plot(closed[:, 0], closed[:, 1], color="lightgrey", lw=6, zorder=0)
     axm.set_aspect("equal"); axm.set_xticks([]); axm.set_yticks([])
     dots = []
     for l in lights:
@@ -260,20 +272,19 @@ def animate(path, r, fname, every=0.5):
     plt.close(fig)
 
 
-# ------------------------------------------------------------------- main --
-
 if __name__ == "__main__":
-    path = LapPath(WAYPOINTS, corner_radius=0.8, v_max=CFG.v_max, a_lat_max=0.5)
-    s_start = path.project(-0.38 + 0.97, 0.96 - 0.23)
+    path = LapPath(WAYPOINTS, v_max=CFG.v_max, v_corner=0.5)
+    x0, y0, yaw0 = 0.6, 0.73, -0.23
+    s_start = path.project(x0, y0)
     goal = s_start + path.length - 0.5
 
-    old = run(path, s_start, goal, use_planner=False)
-    summarise("OLD: constant 0.8 m/s, ignores lights", old)
+    old = run(path, x0, y0, yaw0, goal, use_planner=False)
+    summarise("OLD: constant 0.5 m/s Pure Pursuit, ignores lights", old)
 
-    new = run(path, s_start, goal, use_planner=True)
-    summarise("NEW: eco planner, re-planning every 2 s", new)
+    new = run(path, x0, y0, yaw0, goal, use_planner=True)
+    summarise("NEW: 4-corner Pure Pursuit + 4-side MPC (re-planning every 1 s)", new)
 
     plot_timeline(old, "sim_old_timeline.png", "Old behaviour (constant speed)")
-    plot_timeline(new, "sim_new_timeline.png", "Eco planner")
+    plot_timeline(new, "sim_new_timeline.png", "4-corner Pure Pursuit + 4-side MPC")
     animate(path, new, "sim_eco_drive.gif")
     print(f"\nPlots and animation written to {os.path.abspath(OUT)}")

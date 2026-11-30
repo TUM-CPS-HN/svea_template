@@ -111,13 +111,17 @@ class sim_svea(rx.Node):
     def sim_loop(self):
         curr_time = self.clock.now().to_msg()
 
-        steering = self._percent_to_steer(self.steering_req / self.PERC_TO_LLI_COEFF)
+        steering = self._percent_to_steer(self.steering_req)
         steering += np.random.normal(0, self.STEER_NOISE_STD)
         
-        velocity = self._percent_to_vel(self.velocity_req / self.PERC_TO_LLI_COEFF)
+        velocity = self._percent_to_vel(self.velocity_req)
         velocity += np.random.normal(0, self.SPEED_NOISE_STD)
         
-        if not (curr_time.sec - self.last_ctrl_time.sec) < self.CTRL_WAIT_TIME:
+        elapsed = (
+            (curr_time.sec - self.last_ctrl_time.sec)
+            + (curr_time.nanosec - self.last_ctrl_time.nanosec) / 1e9
+        )
+        if elapsed >= self.CTRL_WAIT_TIME:
             steering, velocity = 0.0, 0.0
 
         self.model.update(steering, velocity, dt=self.time_step)
