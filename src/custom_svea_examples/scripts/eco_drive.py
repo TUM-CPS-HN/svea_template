@@ -34,7 +34,7 @@ from custom_svea_core import rosonic as rx
 from custom_svea_core.interfaces import ActuationInterface, LocalizationInterface, ShowPath
 from custom_svea_core.controllers.pure_pursuit import PurePursuitController
 from custom_svea_examples.eco_planner import (
-    Light, PlannerConfig, green_windows, planner_worker)
+    Light, PlannerConfig, green_windows, planner_worker, safety_net)
 from custom_svea_examples.lap_path import LapPath
 
 
@@ -76,7 +76,7 @@ class eco_drive(rx.Node):
             args=(child, self.cfg, np.array(self.points).reshape(-1, 2).tolist(), 0.8, 0.5))
         self._worker.start()
         self._job_id, self._job_t0, self._busy = 0, {}, False
-        self.guard_active = False
+        self.guard_active = None
 
         # lights: position along the lap + latest state from their topics
         pos = np.array(self.light_positions, dtype=float).reshape(-1, 2)
@@ -195,7 +195,7 @@ class eco_drive(rx.Node):
                 msg += f" -> cross at t+{p.cross_times[0]:.1f}s"   # plan sorts lights by distance
         else:
             msg = "no light within 15 m -> cruise"
-        msg += (f" | solve {solve_ms:.0f} ms | safety net {'ON' if self.guard_active else 'off'}"
+        msg += (f" | solve {solve_ms:.0f} ms | safety net {self.guard_active or 'off'}"
                 f" | violations {self.violations}")
         self.pub_status.publish(String(data=msg))
         self.get_logger().info(msg, throttle_duration_sec=2.0)
@@ -256,31 +256,19 @@ class eco_drive(rx.Node):
         self.pub_v_act.publish(Float32(data=float(v)))
 
     def _safety_net(self, v, v_cmd):
-        """Independent of the planner: if the next light is not green and will
-        not be green by the time the car gets there, limit speed so the car can
-        still stop before it. Once the car is past its stop point it is
-        committed and should clear the light."""
+        """See eco_planner.safety_net: stop in time, or clear the light fast."""
         if not self._lights_ok():
             return v_cmd
-        cap = None
-        for l in self.lights.values():
-            s_l = self._next_occurrence(l['s'])
-            d_stop = s_l - self.cfg.car_front - self.cfg.stop_gap - self.s_car
-            if d_stop < -0.05 or d_stop > self.GUARD_DISTANCE:
-                continue
-            g0, g1 = green_windows(l['state'], l['time_left'])[0]
-            vv = max(v, 0.05)
-            t_reach = max(d_stop, 0.0) / vv
-            # fastest the whole car could clear the light (full gas up to v_max)
-            d_clear = s_l + self.cfg.car_rear - self.s_car
-            t_clear = _time_to_cover(d_clear, v, self.cfg.a_max, self.cfg.v_max)
-            green_on_arrival = g0 <= t_reach
-            can_clear_in_time = t_clear <= g1
-            if not (green_on_arrival and can_clear_in_time):
-                c = math.sqrt(2 * self.GUARD_DECEL * max(d_stop, 0.0))
-                cap = c if cap is None else min(cap, c)
-        self.guard_active = cap is not None and v_cmd > cap
-        return v_cmd if cap is None else min(v_cmd, cap)
+        lights = [(self._next_occurrence(l['s']), l['state'], l['time_left'])
+                  for l in self.lights.values()]
+        v_cmd, mode = safety_net(self.s_car, v, v_cmd, lights, self.cfg,
+                                 v_boost=self.MAX_CMD,
+                                 guard_distance=self.GUARD_DISTANCE, decel=self.GUARD_DECEL)
+        self.guard_active = mode
+        if mode == "clear":
+            self.get_logger().warn("Safety net: speeding up to clear the light before it changes",
+                                   throttle_duration_sec=1.0)
+        return v_cmd
 
     def publish_lap(self):
         msg = Path()
@@ -292,18 +280,6 @@ class eco_drive(rx.Node):
             ps.pose.position.x, ps.pose.position.y = float(x), float(y)
             msg.poses.append(ps)
         self.pub_lap.publish(msg)
-
-
-def _time_to_cover(d, v0, a, vmax):
-    """Time to drive d metres starting at v0, accelerating at a up to vmax."""
-    if d <= 0:
-        return 0.0
-    v0 = min(max(v0, 0.0), vmax)
-    t_acc = (vmax - v0) / a
-    d_acc = v0 * t_acc + 0.5 * a * t_acc ** 2
-    if d <= d_acc:
-        return (-v0 + math.sqrt(v0 ** 2 + 2 * a * d)) / a
-    return t_acc + (d - d_acc) / vmax
 
 
 if __name__ == '__main__':

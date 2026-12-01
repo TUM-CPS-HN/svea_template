@@ -33,7 +33,7 @@ import numpy as np
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from custom_svea_examples.eco_planner import (  # noqa: E402
-    Light, PlannerConfig, green_windows, plan, RED_TIME, YELLOW_TIME, GREEN_TIME)
+    Light, PlannerConfig, green_windows, plan, safety_net, RED_TIME, YELLOW_TIME, GREEN_TIME)
 from custom_svea_examples.lap_path import LapPath  # noqa: E402
 
 OUT = sys.argv[1] if len(sys.argv) > 1 else "."
@@ -86,9 +86,13 @@ def project_near(path, x, y, s_prev):
     return float(cand[np.argmin((px - x) ** 2 + (py - y) ** 2)])
 
 
-def run(path, s_start, goal, use_planner=True, constant_speed=0.8):
+def run(path, s_start, goal, use_planner=True, constant_speed=0.8,
+        latency=None, use_guard=False, light_setup=None):
+    """latency: function returning how late (s) each plan arrives, like a slow
+    or overloaded computer; None = plans arrive at once.
+    use_guard: apply eco_planner.safety_net to every speed command."""
     lights = []
-    for name, (lx, ly), state, left in LIGHT_SETUP:
+    for name, (lx, ly), state, left in (light_setup or LIGHT_SETUP):
         s = path.project(lx, ly)
         if s < s_start:
             s += path.length
@@ -98,6 +102,8 @@ def run(path, s_start, goal, use_planner=True, constant_speed=0.8):
     yaw = float(path.yaw(s_start))
     v, s_car, t = 0.0, s_start, 0.0
     current, plan_t0, next_replan, next_tick = None, 0.0, 0.0, 0.0
+    pending = None                 # (time it arrives, plan, time it was made)
+    n_clear = 0
     n_plans, n_failed, solve_time = 0, 0, 0.0
     log = {k: [] for k in ["t", "x", "y", "yaw", "v", "v_cmd", "s"]}
     log["states"] = []
@@ -110,9 +116,16 @@ def run(path, s_start, goal, use_planner=True, constant_speed=0.8):
                 l.tick(t)
             next_tick += 0.1
 
+        # a slow plan arrives
+        if pending is not None and t >= pending[0]:
+            current, plan_t0 = pending[1], pending[2]
+            pending = None
+
         # re-plan from the real situation
-        if use_planner and t >= next_replan - 1e-9:
+        replan_now = use_planner and t >= next_replan - 1e-9
+        if replan_now:
             next_replan += REPLAN_EVERY
+        if replan_now and pending is None:     # busy with a slow plan: skip, like the node
             near = [Light(l.s, green_windows(l.state, l.time_left), l.name)
                     for l in lights if 0 < l.s - s_car <= LOOKAHEAD_LIGHTS]
             stop = goal - s_car <= 0.6 * CFG.v_max * CFG.horizon
@@ -122,7 +135,11 @@ def run(path, s_start, goal, use_planner=True, constant_speed=0.8):
             solve_time += time.time() - t1
             n_plans += 1
             if p is not None:
-                current, plan_t0 = p, t
+                delay = latency() if latency else 0.0
+                if delay <= 0:
+                    current, plan_t0 = p, t
+                else:
+                    pending = (t + delay, p, t)      # computer busy: arrives late
             else:
                 n_failed += 1          # keep following the previous plan
 
@@ -136,6 +153,11 @@ def run(path, s_start, goal, use_planner=True, constant_speed=0.8):
                 v_cmd = float(np.clip(v_cmd, 0.0, CFG.v_max))
         else:
             v_cmd = constant_speed
+        if use_guard:
+            v_cmd, mode = safety_net(s_car, v, v_cmd,
+                                     [(l.s, l.state, l.time_left) for l in lights],
+                                     CFG, v_boost=CFG.v_max)
+            n_clear += mode == "clear"
 
         # steering: pure pursuit to a point ahead on the path
         ld = 0.5 + 0.4 * v
@@ -165,11 +187,19 @@ def run(path, s_start, goal, use_planner=True, constant_speed=0.8):
         t += SIM_DT
         if s_car >= goal - 0.05 and v < 0.02:
             break
-        if not use_planner and s_car >= goal:
+        if not use_planner and s_car >= goal - 0.05:
             break
 
     log = {k: np.array(v_) for k, v_ in log.items()}
-    return dict(log=log, lights=lights, violations=violations, n_plans=n_plans,
+    # events: count each time the car newly ends up on a non-green light
+    events, prev = [], set()
+    for t_, name, st in violations:
+        key = (name, round(t_ / SIM_DT))
+        if (name, round(t_ / SIM_DT) - 1) not in prev:
+            events.append((t_, name, st))
+        prev.add(key)
+    return dict(log=log, lights=lights, violations=violations, events=events,
+                n_clear=n_clear, n_plans=n_plans,
                 n_failed=n_failed, solve_time=solve_time,
                 energy=float(np.sum(np.diff(log["v"]) ** 2) / SIM_DT))
 
@@ -262,10 +292,45 @@ def animate(path, r, fname, every=0.5):
 
 # ------------------------------------------------------------------- main --
 
+def stress_test(path, s_start, goal, n_seeds=10):
+    """Random light timings x slow planner, with and without the safety net."""
+    import random
+    rng = random.Random(1)
+    setups = []
+    for _ in range(n_seeds):
+        setup = []
+        for name, pos, _, _ in LIGHT_SETUP:
+            st = rng.choice(['Rd', 'YG', 'Gr', 'YR'])
+            setup.append((name, pos, st, rng.uniform(0.2, SimLight.DUR[st])))
+        setups.append(setup)
+    configs = [("plans on time,       no safety net", None, False),
+               ("plans 0.3-3.5 s late, no safety net", lambda: rng.uniform(0.3, 3.5), False),
+               ("plans 0.3-3.5 s late, safety net ON", lambda: rng.uniform(0.3, 3.5), True)]
+    configs += [("NO planner, 0.8 m/s, no safety net  ", "const", False),
+                ("NO planner, 0.8 m/s, safety net ON  ", "const", True)]
+    print(f"\n== Stress test: {n_seeds} random light timings x 4 lights each")
+    for label, lat, guard in configs:
+        ev, clears, crossings, laps = 0, 0, 0, []
+        for setup in setups:
+            if lat == "const":
+                r = run(path, s_start, goal, use_planner=False, constant_speed=0.8,
+                        use_guard=guard, light_setup=setup)
+            else:
+                r = run(path, s_start, goal, latency=lat, use_guard=guard, light_setup=setup)
+            ev += len(r["events"]); clears += r["n_clear"]; crossings += 4
+            laps.append(r["log"]["t"][-1])
+        print(f"   {label}: {ev} bad crossings of {crossings}, "
+              f"avg lap {np.mean(laps):.1f} s" + (f", 'clear' boosts {clears}" if guard else ""))
+
+
 if __name__ == "__main__":
     path = LapPath(WAYPOINTS, corner_radius=0.8, v_max=CFG.v_max, a_lat_max=0.5)
     s_start = path.project(-0.38 + 0.97, 0.96 - 0.23)
     goal = s_start + path.length - 0.5
+    if "--stress" in sys.argv:
+        n = sys.argv[sys.argv.index("--stress") + 1:]
+        stress_test(path, s_start, goal, n_seeds=int(n[0]) if n and n[0].isdigit() else 10)
+        sys.exit(0)
 
     old = run(path, s_start, goal, use_planner=False)
     summarise("OLD: constant 0.8 m/s, ignores lights", old)

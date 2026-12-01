@@ -334,3 +334,67 @@ def planner_worker(conn, cfg: PlannerConfig, waypoints, corner_radius, a_lat_max
         except Exception:          # never let the worker die
             p = None
         conn.send((job_id, p))
+
+
+# --------------------------------------------------------------------------
+# 6. Safety net (independent of the planner)
+# --------------------------------------------------------------------------
+
+def time_to_cover(d, v0, a, vmax):
+    """Time to drive d metres starting at v0, accelerating at a up to vmax."""
+    if d <= 0:
+        return 0.0
+    v0 = min(max(v0, 0.0), vmax)
+    t_acc = (vmax - v0) / a
+    d_acc = v0 * t_acc + 0.5 * a * t_acc ** 2
+    if d <= d_acc:
+        return (-v0 + math.sqrt(v0 ** 2 + 2 * a * d)) / a
+    return t_acc + (d - d_acc) / vmax
+
+
+def safety_net(s_car, v, v_cmd, lights, cfg: PlannerConfig, v_boost,
+               guard_distance=6.0, decel=0.8, clear_margin=0.8):
+    """Last check on the speed command, run every control step.
+
+    lights: (s_light, state, time_left) for each light, s_light being the next
+    time the car meets it (same units as s_car).
+
+    Before the stop point the car may only go on if the light will be green
+    when it arrives AND it can clear the light, at full gas, with
+    `clear_margin` seconds of green to spare. Otherwise speed is capped so it
+    can still stop in time ("stop").
+    If it goes on, or is already past the stop point, it must actually get off
+    the light before green ends: if the commanded speed is too slow for that,
+    it is raised to `v_boost` ("clear").
+
+    Returns (new v_cmd, mode) with mode None, "stop" or "clear".
+    """
+    cap, boost = None, False
+    for s_l, state, left in lights:
+        if state is None or left is None:
+            continue
+        d_stop = s_l - cfg.car_front - cfg.stop_gap - s_car    # to the stop point
+        d_clear = s_l + cfg.car_rear - s_car                    # until rear bumper is past
+        if d_clear <= 0 or d_stop > guard_distance:
+            continue
+        g0, g1 = green_windows(state, left)[0]
+        t_clear_fast = time_to_cover(d_clear, v, cfg.a_max, cfg.v_max)
+        t_clear_cmd = d_clear / max(v_cmd, v, 0.05)             # at the current pace
+        if d_stop >= -0.05:
+            # can still stop here: is it OK to go on?
+            t_reach = max(d_stop, 0.0) / max(v, 0.05)
+            go_ok = g0 <= t_reach and t_clear_fast + clear_margin <= g1
+            if not go_ok:
+                c = math.sqrt(2 * decel * max(d_stop, 0.0))
+                cap = c if cap is None else min(cap, c)
+            elif d_stop < 1.0 and t_clear_cmd + clear_margin > g1:
+                boost = True        # going: make sure we really clear in time
+        else:
+            # committed (front past the stop point): get off the light
+            if state != 'Gr' or t_clear_cmd + 0.3 > left:
+                boost = True
+    if cap is not None:
+        return min(v_cmd, cap), ("stop" if v_cmd > cap else None)
+    if boost and v_cmd < v_boost:
+        return v_boost, "clear"
+    return v_cmd, None
