@@ -437,7 +437,7 @@ class eco_drive(rx.Node):
         If the next light is not green when the car would reach its stop point,
         or the car could not clear it before green ends, cap the speed so the
         car can still stop before the light: v <= sqrt(2 * decel * distance).
-        Once the car is past its stop point it is committed and clears the light.
+        Once the front bumper reaches the light the car is committed and clears it.
         """
         self.guard_active = False
         if not self._lights_ok() or self.s_car is None:
@@ -446,7 +446,11 @@ class eco_drive(rx.Node):
         for l in self.lights.values():
             s_l = self._next_occurrence(l['s'])
             d_stop = s_l - self.cfg.car_front - self.cfg.stop_gap - self.s_car
-            if d_stop < -0.05 or d_stop > self.GUARD_DISTANCE:
+            # Committed only once the front bumper reaches the light. Braking
+            # lag can overshoot the stop line by a few cm; until the bumper is
+            # at the light the cap stays (0 past the stop line), so the car
+            # holds instead of rolling into a red light.
+            if d_stop < -self.cfg.stop_gap or d_stop > self.GUARD_DISTANCE:
                 continue
             g0, g1 = green_windows(l['state'], l['time_left'])[0]
             t_reach = max(d_stop, 0.0) / max(v, 0.05)
