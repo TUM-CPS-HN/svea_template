@@ -21,10 +21,18 @@ Safety (three layers):
 """
 
 import math
+import os
 import threading
 import time
 
-import numpy as np
+# Keep the solver's linear algebra on one thread. With the default (one thread
+# per core) some IPOPT solves took ~0.8 s and starved the other ROS processes:
+# control commands stopped for up to 1 s and the car stalled. Must be set
+# before numpy / casadi are imported.
+for _var in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+    os.environ.setdefault(_var, "1")
+
+import numpy as np  # noqa: E402
 from rclpy.qos import QoSProfile, QoSDurabilityPolicy
 from sensor_msgs.msg import LaserScan
 from std_msgs.msg import String, Float32, Bool
