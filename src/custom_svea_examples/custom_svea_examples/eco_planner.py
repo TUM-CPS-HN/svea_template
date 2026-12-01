@@ -252,6 +252,149 @@ def _solve(s0, v0, goal_s, lights, chosen, cfg, speed_limit) -> Optional[Plan]:
 
 
 # --------------------------------------------------------------------------
+# 3b. The same problem, built ONCE and reused (much faster)
+# --------------------------------------------------------------------------
+# _solve() above rebuilds the whole optimisation problem for every window
+# combination, every replan. Building it is most of the time. Here the problem
+# is built once per (settings, number of lights) and only the numbers change:
+#   - start s0, v0 and the goal are parameters
+#   - each light's "be before the stop point at step k0" and "be past the light
+#     at step k1" become  mask . s <= value  with a 0/1 mask that picks step k0
+#     (or k1); an unused constraint gets an all-zero mask and a huge value
+#   - the corner speed limit is a table of values ahead of s0 (a parameter)
+# The previous solution is used as the starting guess (warm start).
+
+class _ReusableProblem:
+    def __init__(self, cfg, n_lights, with_limit):
+        dt = cfg.dt
+        N = self.N = int(round(cfg.horizon / dt))
+        self.cfg, self.with_limit = cfg, with_limit
+        opti = self.opti = ca.Opti()
+        s = self.s = opti.variable(N + 1)
+        v = self.v = opti.variable(N + 1)
+        a = self.a = opti.variable(N)
+        self.p_s0, self.p_v0, self.p_goal = opti.parameter(), opti.parameter(), opti.parameter()
+
+        opti.subject_to(s[0] == self.p_s0)
+        opti.subject_to(v[0] == self.p_v0)
+        opti.subject_to(s[1:] == s[:-1] + dt * v[:-1])
+        opti.subject_to(v[1:] == v[:-1] + dt * a)
+        opti.subject_to(opti.bounded(cfg.a_min, a, cfg.a_max))
+        opti.subject_to(v >= 0)
+        if with_limit:
+            # speed limit table on a fixed grid of distances AHEAD of s0
+            self.grid = np.arange(-1.0, cfg.v_max * cfg.horizon + 2.0, 0.05)
+            self.p_vlim = opti.parameter(len(self.grid))
+            vlim = ca.interpolant("vlim", "linear", [self.grid])
+            for k in range(N + 1):
+                opti.subject_to(v[k] <= vlim(s[k] - self.p_s0, self.p_vlim))
+        else:
+            opti.subject_to(v <= cfg.v_max)
+        if cfg.stop_at_goal:
+            opti.subject_to(s <= self.p_goal)
+            opti.subject_to(s[N] == self.p_goal)
+
+        self.p_lights = []
+        for _ in range(n_lights):
+            stop_mask, stop_val = opti.parameter(N + 1), opti.parameter()
+            cross_mask, cross_val = opti.parameter(N + 1), opti.parameter()
+            opti.subject_to(ca.dot(stop_mask, s) <= stop_val)
+            opti.subject_to(ca.dot(cross_mask, s) >= cross_val)
+            self.p_lights.append((stop_mask, stop_val, cross_mask, cross_val))
+
+        energy = ca.sumsqr(a) * dt
+        jerk = ca.sumsqr(a[1:] - a[:-1]) / dt
+        remaining = dt * ca.sum1(self.p_goal - s)
+        opti.minimize(cfg.w_energy * energy + cfg.w_jerk * jerk + cfg.w_time * remaining)
+        opti.solver("ipopt", {"ipopt.print_level": 0, "print_time": 0,
+                              "ipopt.sb": "yes", "ipopt.max_iter": 500})
+        self.last = None        # previous solution, used as the starting guess
+
+    def solve(self, s0, v0, goal_s, lights, chosen, speed_limit):
+        cfg, N, dt, opti = self.cfg, self.N, self.cfg.dt, self.opti
+        opti.set_value(self.p_s0, s0)
+        opti.set_value(self.p_v0, v0)
+        opti.set_value(self.p_goal, goal_s)
+        if self.with_limit:
+            opti.set_value(self.p_vlim, np.minimum(cfg.v_max, speed_limit(s0 + self.grid)))
+
+        for (stop_mask, stop_val, cross_mask, cross_val), light, (g0, g1) in zip(
+                self.p_lights, lights, chosen):
+            already_green = g0 <= 0.0
+            g0, g1 = g0 + cfg.margin_start, g1 - cfg.margin_end
+            if g1 <= g0:
+                return None
+            k0, k1 = math.ceil(g0 / dt), math.floor(g1 / dt)
+            if k0 > N:
+                return None
+            k1 = min(k1, N)
+            m0 = np.zeros(N + 1)
+            if not already_green:
+                m0[k0] = 1.0
+                opti.set_value(stop_val, max(light.s - cfg.car_front - cfg.stop_gap, s0))
+            else:
+                opti.set_value(stop_val, 1e6)          # no stop constraint
+            opti.set_value(stop_mask, m0)
+            m1 = np.zeros(N + 1)
+            m1[k1] = 1.0
+            opti.set_value(cross_mask, m1)
+            opti.set_value(cross_val, light.s + cfg.car_rear)
+
+        if self.last is not None:                     # warm start
+            ls, lv, la = self.last
+            opti.set_initial(self.s, s0 + (ls - ls[0]))
+            opti.set_initial(self.v, lv)
+            opti.set_initial(self.a, la)
+        else:
+            end_guess = goal_s if cfg.stop_at_goal else s0 + 0.5 * cfg.v_max * cfg.horizon
+            opti.set_initial(self.s, np.linspace(s0, end_guess, N + 1))
+            opti.set_initial(self.v, (end_guess - s0) / cfg.horizon)
+            opti.set_initial(self.a, 0.0)
+        try:
+            sol = opti.solve()
+        except RuntimeError:
+            return None
+        s_v, v_v, a_v = sol.value(self.s), sol.value(self.v), sol.value(self.a)
+        self.last = (s_v, v_v, a_v)
+        return _make_plan(s_v, v_v, a_v, float(sol.value(opti.f)), goal_s,
+                          lights, chosen, cfg)
+
+
+def _make_plan(s_v, v_v, a_v, cost, goal_s, lights, chosen, cfg):
+    t = cfg.dt * np.arange(len(s_v))
+    cross = tuple(float(np.interp(l.s, s_v, t)) for l in lights)
+    reached = np.nonzero(s_v >= goal_s - 1e-3)[0]
+    energy_J = (cfg.mass_kg * float(np.sum(np.maximum(0.0, a_v * v_v[:-1])) * cfg.dt)
+                if cfg.mass_kg else None)
+    return Plan(t=t, s=s_v, v=v_v, a=a_v,
+                energy=float(np.sum(a_v ** 2) * cfg.dt), energy_J=energy_J,
+                cost=cost, windows=tuple(chosen), cross_times=cross,
+                arrival_time=float(t[reached[0]]) if len(reached) else float(t[-1]))
+
+
+_PROBLEMS = {}          # (settings, number of lights, speed limit?) -> problem
+_REUSE_OK = True        # turned off if this CasADi version can't build it
+
+
+def _solve_fast(s0, v0, goal_s, lights, chosen, cfg, speed_limit):
+    """Same answer as _solve(), using a problem that is built only once."""
+    global _REUSE_OK
+    if _REUSE_OK:
+        key = (repr(cfg), len(lights), speed_limit is not None)
+        try:
+            prob = _PROBLEMS.get(key)
+            if prob is None:
+                if len(_PROBLEMS) >= 8:
+                    _PROBLEMS.pop(next(iter(_PROBLEMS)))
+                prob = _PROBLEMS[key] = _ReusableProblem(cfg, len(lights),
+                                                         speed_limit is not None)
+            return prob.solve(s0, v0, goal_s, lights, chosen, speed_limit)
+        except Exception:               # e.g. old CasADi without this feature
+            _REUSE_OK = False
+    return _solve(s0, v0, goal_s, lights, chosen, cfg, speed_limit)
+
+
+# --------------------------------------------------------------------------
 # 4. Try the sensible window choices and keep the best
 # --------------------------------------------------------------------------
 
@@ -304,7 +447,7 @@ def plan(s0: float, v0: float, goal_s: float, lights: Sequence[Light],
         # a later light can't be crossed before an earlier one
         if any(w2[1] < w1[0] for w1, w2 in zip(chosen, chosen[1:])):
             continue
-        p = _solve(s0, v0, goal_s, ahead, chosen, cfg, speed_limit)
+        p = _solve_fast(s0, v0, goal_s, ahead, chosen, cfg, speed_limit)
         if p is not None and (best is None or p.cost < best.cost):
             best = p
     return best

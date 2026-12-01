@@ -12,8 +12,12 @@ Speed & traffic lights (1 Hz MPC replan + 20 Hz tracking):
   eco_planner.plan() sees upcoming traffic lights across corners, slows down
   smoothly for corners and red lights, and crosses lights only during green.
 
-Safety:
-  Preserves the dynamic LiDAR safe-zone lock from pure_pursuit.py.
+Safety (three layers):
+  1. The MPC only plans crossings inside green windows.
+  2. Stop-line safety net, independent of the MPC: if the next light will not
+     be green when the car gets there (or the car cannot clear it before green
+     ends), cap speed so the car can still stop before the light.
+  3. The dynamic LiDAR safe-zone lock from pure_pursuit.py.
 """
 
 import math
@@ -44,6 +48,9 @@ class eco_drive(rx.Node):
     WAYPOINT_SWITCH_DISTANCE = 0.55     # [m] same corner switch threshold as pure_pursuit.py
     LOOKAHEAD_LIGHTS = 20.0             # [m] plan for lights within this distance ahead
     S_CORRECTION_GAIN = 0.5             # schedule feedback gain on (s_plan - s_car)
+    GUARD_DISTANCE = 6.0                # [m] safety net watches lights this close
+    GUARD_DECEL = 0.8                   # [m/s^2] braking used by safety net and soft stops
+    REPLAN_SYNC_TOL = 0.3               # [m] replan from the plan if the car is this close to it
 
     points = rx.Parameter([-0.38, 0.96, 15.0, -2.69, 18.13, 10.64, 3.22, 14.32])
     light_names = rx.Parameter(['light_a'])
@@ -103,7 +110,10 @@ class eco_drive(rx.Node):
         self.s_car = None          # unwrapped perimeter distance [m]
         self.current = None        # latest MPC Plan
         self.plan_t0 = 0.0
-        self.violations = 0
+        self.violations = 0        # number of red-light entries (events, not ticks)
+        self._on_red_prev = {name: False for name in self.lights}
+        self.guard_active = False
+        self.v_cmd_prev = 0.0
         self._planning = False
         self._pending_result = None
         self._plan_lock = threading.Lock()
@@ -257,10 +267,8 @@ class eco_drive(rx.Node):
     def replan(self):
         if self._planning or self.s_car is None or not self._lights_ok():
             return
-        s0 = float(self.s_car)
+        s0, v0 = self._replan_origin()
         side_snap = int(self.side_idx)
-        _, _, _, v = self.localizer.get_state()
-        v0 = max(0.0, float(v))
 
         near = []
         light_snap = {}
@@ -278,6 +286,33 @@ class eco_drive(rx.Node):
             args=(s0, v0, near, light_snap, side_snap, t0),
             daemon=True,
         ).start()
+
+    def _replan_origin(self):
+        """Where the new plan starts.
+
+        Starting from the measured speed every second makes the command jump
+        at each replan (speed noise). If the car is on schedule, start from
+        where the current plan says it is now instead, so the new plan joins
+        the old one smoothly. Use the measured state when the car is off
+        schedule, or when a light lies between the car and the planned
+        position (the plan must not skip a light the car has not passed).
+        """
+        _, _, _, v = self.localizer.get_state()
+        s_meas, v_meas = float(self.s_car), max(0.0, float(v))
+        if self.current is None:
+            return s_meas, v_meas
+        tp = time.monotonic() - self.plan_t0
+        if tp > self.current.t[-1]:
+            return s_meas, v_meas
+        s_plan = float(np.interp(tp, self.current.t, self.current.s))
+        if abs(s_plan - s_meas) > self.REPLAN_SYNC_TOL:
+            return s_meas, v_meas
+        lo, hi = sorted((s_meas, s_plan))
+        for l in self.lights.values():
+            s_l = self._next_occurrence(l['s']) - self.cfg.car_front
+            if lo <= s_l <= hi:
+                return s_meas, v_meas
+        return s_plan, self.current.speed_at(tp)
 
     def _solve_worker(self, s0, v0, near, light_snap, side_snap, t0):
         try:
@@ -313,7 +348,9 @@ class eco_drive(rx.Node):
                 msg += f" -> cross at t+{p.cross_times[near.index(nxt)]:.1f}s"
         else:
             msg = f"side {side_snap} | no light within {self.LOOKAHEAD_LIGHTS:.0f} m -> cruise"
-        msg += f" | solve {solve_ms:.0f} ms | violations {self.violations}"
+        msg += (f" | solve {solve_ms:.0f} ms"
+                f" | safety net {'ON' if self.guard_active else 'off'}"
+                f" | violations {self.violations}")
         self.pub_status.publish(String(data=msg))
         self.get_logger().info(msg, throttle_duration_sec=2.0)
 
@@ -354,7 +391,9 @@ class eco_drive(rx.Node):
 
         # 3. Longitudinal MPC speed reference + schedule correction
         if self.current is None or not self._lights_ok():
-            v_plan = v_cmd = 0.0
+            # no plan or light data: slow down gently instead of slamming to 0
+            v_plan = 0.0
+            v_cmd = max(0.0, self.v_cmd_prev - self.GUARD_DECEL * self.CONTROL_DT)
         else:
             tp = time.monotonic() - self.plan_t0
             v_plan = self.current.speed_at(tp)
@@ -364,28 +403,62 @@ class eco_drive(rx.Node):
                 0.0, self.cfg.v_max))
             v_cmd = 0.0 if (v_plan < 0.02 and v_ref < 0.03) else v_ref
 
-        # 4. LiDAR obstacle safety lock override
+        # 4. Stop-line safety net (independent of the MPC)
+        v_cmd = self._safety_net(v, v_cmd)
+
+        # 5. LiDAR obstacle safety lock override
         if self.safety_lock:
             steering = 0.0
             v_cmd = 0.0
+        self.v_cmd_prev = v_cmd
 
         self.actuation.send_control(steering, v_cmd if self.is_sim else -v_cmd)
 
-        # 5. Traffic-light violation monitor
+        # 6. Traffic-light violation monitor (counts each entry on red once)
         on_red = False
         for name, l in self.lights.items():
             d = (self.s_car - l['s']) % self.path.length
             on_light = d <= self.cfg.car_rear or d >= self.path.length - self.cfg.car_front
-            if on_light and l['state'] not in (None, 'Gr'):
-                on_red = True
+            red_now = on_light and l['state'] not in (None, 'Gr')
+            if red_now and not self._on_red_prev[name]:
                 self.violations += 1
-                self.get_logger().error(f"Car is on {name} while it is {l['state']}!",
-                                        throttle_duration_sec=1.0)
+                self.get_logger().error(f"Car entered {name} while it is {l['state']}!")
+            self._on_red_prev[name] = red_now
+            on_red = on_red or red_now
 
         self.pub_on_red.publish(Bool(data=on_red))
         self.pub_v_plan.publish(Float32(data=float(v_plan)))
         self.pub_v_cmd.publish(Float32(data=float(v_cmd)))
         self.pub_v_act.publish(Float32(data=float(v)))
+
+    def _safety_net(self, v, v_cmd):
+        """Independent of the MPC (adapted from eco_drive_planner, c2684fa).
+
+        If the next light is not green when the car would reach its stop point,
+        or the car could not clear it before green ends, cap the speed so the
+        car can still stop before the light: v <= sqrt(2 * decel * distance).
+        Once the car is past its stop point it is committed and clears the light.
+        """
+        self.guard_active = False
+        if not self._lights_ok() or self.s_car is None:
+            return v_cmd
+        cap = None
+        for l in self.lights.values():
+            s_l = self._next_occurrence(l['s'])
+            d_stop = s_l - self.cfg.car_front - self.cfg.stop_gap - self.s_car
+            if d_stop < -0.05 or d_stop > self.GUARD_DISTANCE:
+                continue
+            g0, g1 = green_windows(l['state'], l['time_left'])[0]
+            t_reach = max(d_stop, 0.0) / max(v, 0.05)
+            d_clear = s_l + self.cfg.car_rear - self.s_car
+            t_clear = _time_to_cover(d_clear, v, self.cfg.a_max, self.cfg.v_max)
+            if not (g0 <= t_reach and t_clear <= g1):
+                c = math.sqrt(2.0 * self.GUARD_DECEL * max(d_stop, 0.0))
+                cap = c if cap is None else min(cap, c)
+        if cap is None:
+            return v_cmd
+        self.guard_active = v_cmd > cap
+        return min(v_cmd, cap)
 
     def publish_lap(self):
         msg = Path()
@@ -398,6 +471,18 @@ class eco_drive(rx.Node):
             ps.pose.position.x, ps.pose.position.y = float(x), float(y)
             msg.poses.append(ps)
         self.pub_lap.publish(msg)
+
+
+def _time_to_cover(d, v0, a, vmax):
+    """Time to drive d metres starting at v0, accelerating at a up to vmax."""
+    if d <= 0:
+        return 0.0
+    v0 = min(max(v0, 0.0), vmax)
+    t_acc = (vmax - v0) / a
+    d_acc = v0 * t_acc + 0.5 * a * t_acc ** 2
+    if d <= d_acc:
+        return (-v0 + math.sqrt(v0 ** 2 + 2 * a * d)) / a
+    return t_acc + (d - d_acc) / vmax
 
 
 if __name__ == '__main__':
