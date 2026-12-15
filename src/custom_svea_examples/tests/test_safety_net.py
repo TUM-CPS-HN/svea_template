@@ -60,3 +60,17 @@ def test_arriving_just_after_green_starts_is_allowed():
 def test_light_already_cleared_is_ignored():
     v_cmd, mode = net(L + CFG.car_rear + 0.1, 0.5, 0.5, "Rd", 3.0)
     assert mode is None and v_cmd == 0.5
+
+
+def test_rolled_past_the_stop_point_at_red_stops_before_the_light():
+    # front bumper 0.1 m past the stop point (0.1 m before the light), light
+    # red: the car can still stop with hard braking, so it must NOT "commit"
+    # and drive through the red light
+    v_cmd, mode = net(STOP + 0.1, 0.3, 0.6, "Rd", 3.0)
+    assert mode == "stop" and v_cmd < 0.6
+
+
+def test_rolled_past_the_stop_point_too_fast_to_stop_clears():
+    # same place but 1 m/s: cannot stop in 5 cm, so getting off is safer
+    v_cmd, mode = net(STOP + 0.1, 1.0, 1.0, "YR", 1.5)
+    assert mode == "clear"

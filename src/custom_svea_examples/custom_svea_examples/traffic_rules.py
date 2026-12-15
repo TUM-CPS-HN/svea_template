@@ -110,7 +110,8 @@ def stop_speed(d, decel, reaction_time=0.0):
 
 
 def safety_net(s_car, v, v_cmd, lights, cfg, v_boost,
-               guard_distance=6.0, decel=0.8, clear_margin=0.8, reaction_time=0.0):
+               guard_distance=6.0, decel=0.8, clear_margin=0.8, reaction_time=0.0,
+               hard_decel=1.5):
     """Last check on the speed command, run every control step.
 
     lights: (s_light, state, time_left) for each light, s_light being the next
@@ -129,6 +130,9 @@ def safety_net(s_car, v, v_cmd, lights, cfg, v_boost,
     reaction_time: seconds the car keeps rolling before it really brakes. The
     eco-drive car (Tutorial 2) uses 0 because its planner already plans the
     stop; the Tutorial 3 cars rely on this rule alone, so they use ~0.3 s.
+    hard_decel: braking [m/s^2] we may use to stop when the front bumper has
+    already rolled past the stop point but not onto the light (the sim's ESC
+    can brake ~2 m/s^2; 1.5 leaves some margin).
 
     Returns (new v_cmd, mode) with mode None, "stop" or "clear".
     """
@@ -165,10 +169,25 @@ def safety_net(s_car, v, v_cmd, lights, cfg, v_boost,
             elif d_stop < 1.0 and t_clear_cmd + clear_margin > g1:
                 boost = True        # going: make sure we really clear in time
         else:
-            # Committed: our front is past the stop point, stopping now would
-            # leave us ON the light. The only safe thing is to get off it.
+            # Past the stop point: our front bumper is inside the stop_gap
+            # (or already over the light).
+            d_front = s_l - cfg.car_front - s_car    # front bumper -> light [m]
+            room = d_front - 0.05                    # stop 5 cm before the light itself
             if state != 'Gr' or t_clear_cmd + 0.3 > left:
-                boost = True
+                # The light isn't green, or green ends before we'd be off it.
+                can_stop = (room > 0 and
+                            v * reaction_time + v * v / (2 * hard_decel) <= room)
+                if state != 'Gr' and can_stop:
+                    # Not on the light yet, and it isn't green: brake hard and
+                    # stop in the little room left, rather than drive through.
+                    # (Without this, rolling 5 cm past the stop line at red made
+                    # the car "commit" and cross on red.)
+                    c = stop_speed(room, hard_decel, reaction_time)
+                    cap = c if cap is None else min(cap, c)
+                else:
+                    # Already on the light (or it is still green but ending):
+                    # the only safe thing is to get off it.
+                    boost = True
     if cap is not None:
         # Some light says stop: never faster than its cap.
         return min(v_cmd, cap), ("stop" if v_cmd > cap else None)
