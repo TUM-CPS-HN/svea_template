@@ -146,3 +146,10 @@ def test_next_light_reports_distance_from_the_front_bumper():
     name, d, state, left = tl.next_light(S_LIGHT - 2.0, now=0.1)
     assert name == "light_a" and state == "Rd" and left == 3.0
     assert d == pytest.approx(2.0 - CAR.car_front)
+
+
+def test_silent_light_is_not_reported_as_a_violation():
+    # no light node running (Task 1): nothing to violate
+    tl = lights()
+    assert tl.on_light(S_LIGHT) == [("light_a", None)]
+    assert tl.violations(S_LIGHT) == []

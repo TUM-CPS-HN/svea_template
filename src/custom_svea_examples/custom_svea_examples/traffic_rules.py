@@ -327,6 +327,8 @@ class TrafficLights:
 
     def violations(self, s_car, strict=True):
         """Lights the car is on while it may not be. strict: anything but
-        green counts; otherwise only red does."""
-        bad = ('Rd', 'YR', 'YG', None) if strict else ('Rd',)
+        green counts; otherwise only red does. A light that never reported
+        (state None, e.g. no light node running) is not counted: this is a
+        monitor of what really happened, not the cautious driving rule."""
+        bad = ('Rd', 'YR', 'YG') if strict else ('Rd',)
         return [(n, st) for n, st in self.on_light(s_car) if st in bad]
