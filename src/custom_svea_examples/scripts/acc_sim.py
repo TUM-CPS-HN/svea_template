@@ -338,8 +338,12 @@ def _on(path, car, s, name, tl):
 # ============================================================================
 
 def describe(sc, r):
+    # nan = the follower was never close behind the leader (e.g. a light split
+    # them and its cruise speed was too close to the leader's to catch up)
+    err = ("never close  " if math.isnan(r['mean_abs_gap_err'])
+           else f"{r['mean_abs_gap_err']:.3f} m")
     return (f"task {sc.task} | laps {r['laps']:4.1f} | min gap {r['min_gap']:5.2f} m | "
-            f"mean |gap err| {r['mean_abs_gap_err']:.3f} m | non-green entries "
+            f"mean |gap err| {err} | non-green entries "
             f"L {r['entries']['leader']} F {r['entries']['follower']} "
             f"(red L {r['red_entries']['leader']} F {r['red_entries']['follower']}) | "
             f"follower stopped alone {r['alone_stops']}")
