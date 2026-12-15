@@ -80,3 +80,80 @@ class CarSize:
     @property
     def length(self):
         return self.car_front + self.car_rear
+
+
+def time_to_cover(d, v0, a, vmax):
+    """Time to drive d metres starting at v0, accelerating at a up to vmax."""
+    if d <= 0:
+        return 0.0
+    v0 = min(max(v0, 0.0), vmax)
+    t_acc = (vmax - v0) / a
+    d_acc = v0 * t_acc + 0.5 * a * t_acc ** 2
+    if d <= d_acc:
+        return (-v0 + math.sqrt(v0 ** 2 + 2 * a * d)) / a
+    return t_acc + (d - d_acc) / vmax
+
+
+def safety_net(s_car, v, v_cmd, lights, cfg, v_boost,
+               guard_distance=6.0, decel=0.8, clear_margin=0.8):
+    """Last check on the speed command, run every control step.
+
+    lights: (s_light, state, time_left) for each light, s_light being the next
+    time the car meets it (same units as s_car).
+    cfg: anything with v_max, a_max, car_front, car_rear, stop_gap
+    (CarSize or eco_planner.PlannerConfig).
+
+    Before the stop point the car may only go on if the light will be green
+    when it arrives AND it can clear the light, at full gas, with
+    `clear_margin` seconds of green to spare. Otherwise speed is capped so it
+    can still stop in time ("stop").
+    If it goes on, or is already past the stop point, it must actually get off
+    the light before green ends: if the commanded speed is too slow for that,
+    it is raised to `v_boost` ("clear").
+
+    Returns (new v_cmd, mode) with mode None, "stop" or "clear".
+    """
+    cap, boost = None, False         # lowest speed cap found / "must clear a light"
+    for s_l, state, left in lights:
+        if state is None or left is None:
+            continue                 # never heard from this light (TrafficLights
+                                     # turns that into "red" before calling us)
+        # Picture the road:   car centre --> stop point --> light --> light + rear
+        # stop point = where the car's CENTRE is when its front bumper is
+        #              stop_gap before the light
+        d_stop = s_l - cfg.car_front - cfg.stop_gap - s_car    # metres to the stop point
+        d_clear = s_l + cfg.car_rear - s_car                    # metres until rear bumper is past
+        if d_clear <= 0 or d_stop > guard_distance:
+            continue                 # light already behind us, or still far away
+        # first green window from now: green from g0 to g1 seconds from now
+        # (g0 = 0 if it is green already)
+        g0, g1 = green_windows(state, left)[0]
+        # how long to get the whole car past the light at full gas ...
+        t_clear_fast = time_to_cover(d_clear, v, cfg.a_max, cfg.v_max)
+        # ... and at the pace we are going now
+        t_clear_cmd = d_clear / max(v_cmd, v, 0.05)
+        if d_stop >= -0.05:
+            # We are before the stop point, so we can still stop: is it OK to go on?
+            # It is only OK if (a) the light is green when we arrive and
+            # (b) we can get past it with clear_margin seconds of green to spare.
+            t_reach = max(d_stop, 0.0) / max(v, 0.05)            # time to the stop point
+            go_ok = g0 <= t_reach and t_clear_fast + clear_margin <= g1
+            if not go_ok:
+                # Must stop: the fastest speed from which braking at `decel`
+                # still stops at the stop point is sqrt(2 * decel * distance).
+                c = math.sqrt(2 * decel * max(d_stop, 0.0))
+                cap = c if cap is None else min(cap, c)          # keep the strictest light
+            elif d_stop < 1.0 and t_clear_cmd + clear_margin > g1:
+                boost = True        # going: make sure we really clear in time
+        else:
+            # Committed: our front is past the stop point, stopping now would
+            # leave us ON the light. The only safe thing is to get off it.
+            if state != 'Gr' or t_clear_cmd + 0.3 > left:
+                boost = True
+    if cap is not None:
+        # Some light says stop: never faster than its cap.
+        return min(v_cmd, cap), ("stop" if v_cmd > cap else None)
+    if boost and v_cmd < v_boost:
+        # Some light we are on (or about to be on) will change soon: hurry up.
+        return v_boost, "clear"
+    return v_cmd, None               # lights don't change anything
