@@ -191,3 +191,43 @@ def safe_speed(gap, v_lead, p: AccParams):
         return 0.0                  # already too close: the only safe speed is 0
     b, tr = p.max_decel, p.reaction_time
     return b * (-tr + math.sqrt(tr * tr + 2 * room / b))
+
+
+# ==========================================================================
+# 3. SMOOTHNESS AND SPEED TRACKING
+# ==========================================================================
+
+class SpeedRamp:
+    """A speed reference that moves toward a target at a limited rate.
+
+    Normal case: at most +max_accel or -max_decel per second, so the command
+    never jumps (the tutorial's "respect max_accel / max_decel").
+    Hard limit (crash or red light ahead): if braking at max_decel would leave
+    us above the hard limit, brake harder - up to emergency_decel.
+    Correctness beats comfort.
+    """
+
+    def __init__(self, max_accel, max_decel, emergency_decel, v0=0.0):
+        self.max_accel = max_accel              # [m/s^2]
+        self.max_decel = max_decel              # [m/s^2]
+        self.emergency_decel = emergency_decel  # [m/s^2]
+        self.v = v0                             # current reference [m/s]
+
+    def step(self, target, dt, hard_cap=math.inf):
+        """Move one control step toward `target`.
+
+        Returns (new reference, True if it had to brake harder than max_decel).
+        """
+        lowest = self.v - self.max_decel * dt       # slowest we may get this step
+        highest = self.v + self.max_accel * dt      # fastest we may get this step
+        v = min(max(target, lowest), highest)       # clamp the target into that band
+
+        emergency = False
+        if v > hard_cap:                            # comfortable braking isn't enough
+            # brake as hard as needed to reach the cap, but not harder than
+            # the emergency limit (the car can't do more anyway)
+            v = max(hard_cap, self.v - self.emergency_decel * dt)
+            emergency = True
+
+        self.v = max(v, 0.0)                        # never ask for reverse
+        return self.v, emergency
