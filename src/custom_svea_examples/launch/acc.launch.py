@@ -100,6 +100,10 @@ def main(
                    name=name,
                    is_sim=True,
                    is_indoor=True,
+                   # There is one global /map_server for everyone. Only the
+                   # first car starts it; a second copy would fail with
+                   # "Lifecycle transition ... failed" in the log.
+                   use_map=(name == leader),
                    map_name=MAP_NAME,
                    initial_pose_x=x,
                    initial_pose_y=y,
