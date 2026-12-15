@@ -231,3 +231,34 @@ class SpeedRamp:
 
         self.v = max(v, 0.0)                        # never ask for reverse
         return self.v, emergency
+
+
+class SpeedPI:
+    """Speed reference -> speed command sent to the car.
+
+    The SVEA and its simulator only reach ~1/1.27 = 79% of the commanded
+    speed (see sim_svea.PERC_TO_LLI_COEFF). So we compare the MEASURED speed
+    with the reference and push the command up until they match:
+        cmd = v_ref + kp * error + ki * integral(error)
+    Same gains as eco_drive.py (Tutorial 2), which were tested there.
+    """
+
+    def __init__(self, kp=0.8, ki=1.0, i_limit=0.5, max_cmd=1.4, stop_below=0.02):
+        self.kp = kp                    # proportional gain [-]
+        self.ki = ki                    # integral gain [1/s]
+        self.i_limit = i_limit          # anti-windup: |integral| <= this [m]
+        self.max_cmd = max_cmd          # [m/s] the command may exceed v_max to REACH v_max
+        self.stop_below = stop_below    # [m/s] a reference below this means "stand still"
+        self.integral = 0.0
+
+    def step(self, v_ref, v, dt):
+        if v_ref < self.stop_below:
+            # Asked to stand still: send exactly 0 and forget the integral, so
+            # the car doesn't creep forward at a red light or behind the leader.
+            self.integral = 0.0
+            return 0.0
+        err = v_ref - v                                     # > 0: too slow
+        self.integral = float(np.clip(self.integral + err * dt,
+                                      -self.i_limit, self.i_limit))
+        cmd = v_ref + self.kp * err + self.ki * self.integral
+        return float(np.clip(cmd, 0.0, self.max_cmd))       # forward only
