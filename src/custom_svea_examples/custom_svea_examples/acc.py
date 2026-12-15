@@ -136,3 +136,38 @@ class AccParams:
         """List of all field names - the ROS node uses it to copy its
         rx.Parameters into an AccParams in one loop."""
         return [f.name for f in fields(cls)]
+
+
+# ==========================================================================
+# 2. THE CONTROL LAW AND THE COLLISION LIMIT (pure functions)
+# ==========================================================================
+
+def desired_gap(v_ego, p: AccParams):
+    """Gap the follower wants at its current speed [m]:  d_des = d0 + h * v."""
+    # max(v_ego, 0): odometry noise can report a tiny negative speed at
+    # standstill; that must not shrink the desired gap below d0.
+    return p.standstill_gap + p.time_headway * max(v_ego, 0.0)
+
+
+def spacing_speed(gap, v_ego, v_lead, p: AccParams):
+    """The ACC law: the speed that keeps the desired gap (see the docstring).
+
+    gap     free road to the leader's rear bumper [m]
+    v_ego   my measured speed [m/s]
+    v_lead  the leader's measured speed [m/s]
+    """
+    # Gap error: positive = I am too far back, negative = I am too close.
+    e = gap - desired_gap(v_ego, p)
+
+    # Gap correction, capped from ABOVE only: closing a big gap is limited to
+    # max_closing_speed, but backing off when too close is NOT capped
+    # (being too close is a safety issue, so we may slow down as much as needed).
+    correction = min(p.k_gap * e, p.max_closing_speed)
+
+    # Relative-speed term: (v_lead - v_ego) < 0 means the gap is closing, so
+    # this term pulls my speed down by the closing speed (times k_rel).
+    v = v_ego + p.k_rel * (v_lead - v_ego) + correction
+
+    # Never above the set speed (this is what makes the follower "cruise"
+    # when the leader is far ahead or faster than cruise).
+    return min(v, p.cruise_velocity)
