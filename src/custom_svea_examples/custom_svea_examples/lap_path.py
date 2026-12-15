@@ -97,3 +97,17 @@ class LapPath:
         """Arc length of the path point closest to (x, y)."""
         i = int(np.argmin((self.x - x) ** 2 + (self.y - y) ** 2))
         return float(self.s[i])
+
+    def track(self, x, y, s_prev=None, back=0.5, ahead=1.5):
+        """Like project(), but continues from the previous value s_prev.
+
+        Searches only from s_prev - back to s_prev + ahead, so the result
+        never jumps to another leg that happens to be close, and it keeps
+        growing lap after lap (it is not wrapped). Without s_prev it falls
+        back to project().
+        """
+        if s_prev is None:
+            return self.project(x, y)
+        cand = np.arange(s_prev - back, s_prev + ahead, 0.01)
+        px, py = self.xy(cand)
+        return float(cand[np.argmin((px - x) ** 2 + (py - y) ** 2)])
