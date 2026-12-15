@@ -30,7 +30,7 @@ class imu_bias_remove(rx.Node):
     sample_count = 100
     sample_counter = 0
 
-    frame_id = rx.Parameter('imu')
+    frame_id = rx.Parameter('self/imu')
     imu_topic = rx.Parameter('/self/mavros/imu/data_raw')
     imu_repub_topic = rx.Parameter('/self/mavros/imu/data_raw/filtered')
 

@@ -21,7 +21,7 @@ class MPCLapController:
 
         # Horizon and discretization step [s]
         self.N = 25
-        self.dt_val = 0.2
+        self.dt_val = 0.25
         self.dt = ca.DM(self.dt_val)
 
         # Rotated superellipse parameters: (ax*x + ay*y + p)^(2n) + (bx*x + by*y + q)^(2n) = c^(2n)
@@ -39,16 +39,15 @@ class MPCLapController:
         self.yc = 5.82
 
         # Objective weights
-        self.w_dist = 1500.0
+        self.w_dist = 3000.0
         self.w_dist_final = 0.5 * self.N * self.w_dist
-        self.w_heading_final = 8.0
+        # Weighted high enough relative to w_dist so parking facing backwards on the
+        # curve is heavily penalized compared to merging cleanly in the CCW direction.
+        self.w_heading_final = 100.0
         self.w_progress = 25.0
         self.w_accel = 1.5
-        self.w_steer_rate = 2.0
-
-        # Exact-penalty slack weight scaled to w_progress so the linear slope at s = 0
-        # (0.2 * w_slack_light = 100 * w_progress) always dominates the progress reward
-        self.w_slack_light = 500.0 * self.w_progress
+        self.w_steer_rate = 5.0
+        self.w_slack_light = 2500.0
 
         # Physical vehicle bounds (matching mpc_park.py / SVEA)
         self.min_steering = np.radians(-40.0)
@@ -61,19 +60,14 @@ class MPCLapController:
         self.max_velocity = float(max_velocity)
 
         self.min_acceleration = -0.8
-        self.max_acceleration = 0.6
+        self.max_acceleration = 0.8
 
         # Wheelbase (matches Bicycle4D.L = 0.32 m) and base_link -> rear_axle offset [m]
         self.L = ca.DM(0.32)
         self.rear_axle_offset = 0.15
 
-        # Traffic light forbidden-zone longitudinal buffers [m] relative to light position:
-        # Starts 0.45 m upstream (front bumper stops at the light) and extends 1.15 m
-        # downstream (1.60 m total width so the car cannot jump across in a single dt step).
-        self.light_front_buffer = 0.45
-        self.light_back_buffer = 1.15
-        self.light_disable_margin = 0.30  # inner margin [m] inside zone before disabling active cycle
-        self.light_time_margin = 0.35     # conservative buffer [s] before Y_s to absorb ESC lag / noise
+        # Symmetric angular exclusion threshold around each traffic light [rad]
+        self.light_angle_threshold = np.radians(3.0)
 
         # Setup CasADi Opti problem once
         self.opti = ca.Opti()
@@ -87,6 +81,28 @@ class MPCLapController:
         self.sol = None
         self._prev_x = None
         self._prev_u = None
+        self._consecutive_failures = 0
+
+        # Run a silent dummy solve at construction time to trigger one-time CasADi/IPOPT/MUMPS
+        # initialization (~300-500 ms) before driving begins, preventing Tick 1 from timing out
+        # against ipopt.max_wall_time.
+        self._warmup_solver()
+
+    def _warmup_solver(self):
+        dummy_state = np.array([7.49, -1.30, -0.224, 0.0, 0.0])
+        zone_units = np.zeros((2, self.max_lights))
+        zone_units[0, :] = 1.0
+        self.opti.set_value(self.x_init, dummy_state)
+        self.opti.set_value(self.light_zone_unit, zone_units)
+        self.opti.set_value(self.light_cos_thresh, np.ones(self.max_lights))
+        self.opti.set_value(self.light_active, np.zeros((self.max_lights, self.N)))
+        self.opti.set_initial(self.x, np.tile(dummy_state[:, None], (1, self.N + 1)))
+        self.opti.set_initial(self.u, np.zeros((2, self.N)))
+        self.opti.set_initial(self.s_light, 0.0)
+        try:
+            self.opti.solve()
+        except RuntimeError:
+            pass
 
     def _n_distance(self, x_pos, y_pos):
         """Normalized 2n-th root superellipse radius (equals 1.0 on the lap curve)."""
@@ -114,8 +130,17 @@ class MPCLapController:
         state[0] = state[0] - self.rear_axle_offset * np.cos(yaw)
         state[1] = state[1] - self.rear_axle_offset * np.sin(yaw)
 
+        # Unwrap yaw to stay continuous with the previous warm-start trajectory so a +-pi
+        # wrap from LocalizationInterface never injects a 2*pi jump into x_guess and causes
+        # IPOPT to spin the car in a 360-deg circle to bridge the discontinuity.
+        if self._prev_x is not None:
+            ref_yaw = float(self._prev_x[2, 1])
+            state[2] = ref_yaw + math.atan2(
+                math.sin(state[2] - ref_yaw), math.cos(state[2] - ref_yaw)
+            )
+
         zone_units, cos_thresh, active_mask = self._build_traffic_light_params(
-            state, traffic_lights or []
+            traffic_lights or []
         )
 
         self.opti.set_value(self.x_init, state)
@@ -135,36 +160,80 @@ class MPCLapController:
             self.opti.set_initial(self.x, x_guess)
             self.opti.set_initial(self.u, np.zeros((2, self.N)))
 
-        self.opti.set_initial(self.s_light, 0.0)
+        # Initialize s_light to be immediately feasible for x_guess so IPOPT
+        # does not waste iterations restoring primal feasibility on active lights
+        rx_g = x_guess[0, 1:] - self.xc
+        ry_g = x_guess[1, 1:] - self.yc
+        r_g = np.sqrt(rx_g ** 2 + ry_g ** 2 + 1e-8)
+        ux_g = rx_g / r_g
+        uy_g = ry_g / r_g
+        cos_sim_g = (
+            zone_units[0:1, :].T * ux_g[None, :]
+            + zone_units[1:2, :].T * uy_g[None, :]
+        )
+        denom_g = (1.0 - cos_thresh)[:, None] + 1e-6
+        viol_g = active_mask * (cos_sim_g - cos_thresh[:, None]) / denom_g
+        self.opti.set_initial(self.s_light, np.maximum(0.0, viol_g))
 
         try:
             self.sol = self.opti.solve()
             self._prev_x = np.array(self.sol.value(self.x))
             self._prev_u = np.array(self.sol.value(self.u))
+            self._consecutive_failures = 0
 
             steering_cmd = float(self._prev_x[4, 1])
             velocity_cmd = float(self._prev_x[3, 1])
             return steering_cmd, velocity_cmd
 
         except RuntimeError as e:
+            status = ""
+            try:
+                status = self.opti.stats().get("return_status", "")
+            except Exception:
+                pass
+
+            if (
+                status in ("Maximum_WallTime_Exceeded", "Maximum_Iterations_Exceeded")
+                and self._consecutive_failures < 5
+            ):
+                self._consecutive_failures += 1
+
+                # Never overwrite _prev_x with an unconverged opti.debug.value() iterate:
+                # partial iterates can point into the wrong local optimum (e.g., turning
+                # the wrong way onto the curve) and poison subsequent warm-starts.
+                # Instead, shift the last valid converged trajectory if we have one, or
+                # stay stopped with a clean cold-start if no valid plan exists yet.
+                if self._prev_x is not None and self._prev_x.shape[1] > 2:
+                    shifted_x = np.hstack([self._prev_x[:, 1:], self._prev_x[:, -1:]])
+                    shifted_u = np.hstack([self._prev_u[:, 1:], self._prev_u[:, -1:]])
+                    self._prev_x = shifted_x
+                    self._prev_u = shifted_u
+                    steering_cmd = float(np.clip(shifted_x[4, 1], self.min_steering, self.max_steering))
+                    velocity_cmd = float(np.clip(shifted_x[3, 1], self.min_velocity, self.max_velocity))
+                else:
+                    steering_cmd, velocity_cmd = 0.0, 0.0
+
+                if self._node is not None:
+                    self._node.get_logger().warn(
+                        f"IPOPT hit {status} ({self._consecutive_failures}/5); "
+                        f"using fallback cmd (steer={np.degrees(steering_cmd):.1f} deg, v={velocity_cmd:.2f} m/s)"
+                    )
+                return steering_cmd, velocity_cmd
+
             if self._node is not None:
-                self._node.get_logger().error(f"IPOPT Failed: {e}")
+                self._node.get_logger().error(f"IPOPT Failed ({status}): {e}")
             self._prev_x = None
             self._prev_u = None
+            self._consecutive_failures = 0
             return 0.0, 0.0
 
-    def _build_traffic_light_params(self, rear_state, traffic_lights):
+    def _build_traffic_light_params(self, traffic_lights):
         """Convert traffic light positions and (Y_s - curr, R_e - curr) windows into CasADi parameters."""
         zone_units = np.zeros((2, self.max_lights))
         zone_units[0, :] = 1.0
         cos_thresh = np.ones(self.max_lights)
         active_mask = np.zeros((self.max_lights, self.N))
-
-        car_rx = rear_state[0] - self.xc
-        car_ry = rear_state[1] - self.yc
-        car_r_norm = max(1.0, math.hypot(car_rx, car_ry))
-        car_ux = car_rx / car_r_norm
-        car_uy = car_ry / car_r_norm
+        light_cos = math.cos(self.light_angle_threshold)
 
         for m in range(min(len(traffic_lights), self.max_lights)):
             item = traffic_lights[m]
@@ -177,27 +246,14 @@ class MPCLapController:
             lrx = lx - self.xc
             lry = ly - self.yc
             R_m = max(1.0, math.hypot(lrx, lry))
-            phi_L = math.atan2(lry, lrx)
 
-            phi_center = phi_L + (self.light_back_buffer - self.light_front_buffer) / (2.0 * R_m)
-            half_width = (self.light_front_buffer + self.light_back_buffer) / (2.0 * R_m)
-
-            zone_units[0, m] = math.cos(phi_center)
-            zone_units[1, m] = math.sin(phi_center)
-            cos_thresh[m] = math.cos(half_width)
-
-            # Inner threshold (smaller angle -> higher cosine similarity) to disable an
-            # already-active yellow/red light only if the moving car is clearly inside the zone
-            cos_sim_car = car_ux * zone_units[0, m] + car_uy * zone_units[1, m]
-            disable_thresh = math.cos(max(0.0, half_width - self.light_disable_margin / R_m))
+            zone_units[0, m] = lrx / R_m
+            zone_units[1, m] = lry / R_m
+            cos_thresh[m] = light_cos
 
             for ys_rel, re_rel in windows:
-                ys_eff = ys_rel - self.light_time_margin
-                if ys_eff <= 0.0 and cos_sim_car > disable_thresh and rear_state[3] > 0.15:
-                    continue
-
-                # s = floor((Y_s - margin - curr) / dt), e = ceil((R_e - curr) / dt)
-                s_step = math.floor(ys_eff / self.dt_val)
+                # s = floor((Y_s - curr) / dt), e = ceil((R_e - curr) / dt)
+                s_step = math.floor(ys_rel / self.dt_val)
                 e_step = math.ceil(re_rel / self.dt_val)
 
                 k_start = max(1, s_step)
@@ -334,11 +390,13 @@ class MPCLapController:
 
     def set_solver_options(self):
         opts = {
+            "detect_simple_bounds": True,
             "ipopt.print_level": 0,
             "print_time": 0,
-            "ipopt.max_iter": 150,
-            "ipopt.tol": 1e-4,
-            "ipopt.acceptable_tol": 1e-3,
+            "ipopt.max_iter": 100,
+            "ipopt.max_wall_time": 0.25,
+            "ipopt.tol": 1e-3,
+            "ipopt.acceptable_tol": 1e-2,
         }
         self.opti.solver("ipopt", opts)
 

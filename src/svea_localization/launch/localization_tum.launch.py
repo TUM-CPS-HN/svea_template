@@ -44,11 +44,16 @@ def main(
 
     if use_map:
 
+        # Give Jetson nodes generous time to register with ROS and expose their
+        # lifecycle services (BetterLaunch defaults lifecycle_waittime to 0.01s,
+        # which can silently skip activation if service creation lags slightly).
         bl.node("nav2_map_server", "map_server",
                 name="map_server",
                 params=dict(yaml_filename=bl.find(map_pkg, f"{map_name}.yaml"),
                             use_sim_time=False,
-                            topic_name=map_topic))
+                            topic_name=map_topic),
+                ros_waittime=15.0,
+                lifecycle_waittime=5.0)
 
     with bl.group(name):
 
@@ -111,8 +116,10 @@ def main(
                                    lidar_ip=lidar_ip,
                                    lidar_frame=f"{name}/laser")
 
-                # BetterLaunch manages lifecycle nodes automatically, so no need to
-                # run lifecycle_manager manually.
+                # BetterLaunch manages lifecycle nodes automatically, but on Jetson
+                # AMCL can register its node name slightly before its lifecycle
+                # services come up. Give it generous timeouts so BetterLaunch
+                # reliably configures and activates it instead of leaving it at CREATING.
                 bl.node("nav2_amcl", "amcl",
                         name="amcl",
                         param_files=AMCL_PARAMS_FILE,
@@ -125,7 +132,10 @@ def main(
                                 "initial_pose.yaw": initial_pose_a,
                                 "base_frame_id": base_frame,
                                 "odom_frame_id": odom_frame,
-                                "map_frame_id": map_frame})
+                                "global_frame_id": map_frame,
+                                "map_frame_id": map_frame},
+                        ros_waittime=15.0,
+                        lifecycle_waittime=5.0)
 
         else:
 

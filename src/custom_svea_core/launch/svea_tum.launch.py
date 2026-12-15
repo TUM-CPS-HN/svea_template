@@ -84,7 +84,8 @@ def main(
         #                     to_topic=f"{name}/scan/filtered"))
 
         bl.node("custom_svea_core", "imu_bias_remover.py",
-                name="imu_bias_remover")
+                name="imu_bias_remover",
+                params=dict(frame_id=f"{name}/imu"))
 
     if use_zenoh:
 
