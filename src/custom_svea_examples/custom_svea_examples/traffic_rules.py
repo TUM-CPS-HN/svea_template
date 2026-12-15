@@ -157,3 +157,79 @@ def safety_net(s_car, v, v_cmd, lights, cfg, v_boost,
         # Some light we are on (or about to be on) will change soon: hurry up.
         return v_boost, "clear"
     return v_cmd, None               # lights don't change anything
+
+
+# --------------------------------------------------------------------------
+# All the lights on the lap, as seen by one car
+# --------------------------------------------------------------------------
+
+class TrafficLights:
+    """Latest state of every light on the lap + the speed rule for one car.
+
+    Feed it the light topics (update_state / update_time_left), then call
+    limit() every control step. Positions along the lap come from a LapPath,
+    so the same object works for any car driving that lap.
+
+    A light we have not heard from for `stale_after` seconds (light node not
+    started, crashed, network trouble) is treated as red: the car may drive up
+    to it but not through it.
+    """
+
+    # What a silent light is assumed to show: red, for a long time. With 100 s
+    # left, green_windows() puts the next green ~100 s away, so safety_net
+    # will never let the car through - only up to the stop point.
+    UNKNOWN = ('Rd', 100.0)
+
+    def __init__(self, path, names: Sequence[str], positions, car: CarSize,
+                 guard_distance=6.0, decel=0.8, v_boost=1.0, stale_after=1.0):
+        """
+        path            LapPath of the lap the car drives
+        names           light names, e.g. ['light_a', 'light_b']; each light
+                        publishes /<name>/state and /<name>/time_left
+        positions       flat [x0, y0, x1, y1, ...] or [[x0, y0], ...] on the map
+        car             CarSize (bumper offsets, gas, top speed)
+        guard_distance  [m] only lights whose stop point is closer than this matter
+        decel           [m/s^2] braking used to compute the "stop" speed cap
+        v_boost         [m/s] speed to use when the car must clear a light
+        stale_after     [s] a light silent for longer than this counts as red
+        """
+        pos = np.asarray(positions, dtype=float).reshape(-1, 2)   # -> [[x, y], ...]
+        if len(pos) != len(names):
+            raise ValueError("need one (x, y) position per light name")
+        self.path, self.car = path, car
+        self.guard_distance, self.decel = guard_distance, decel
+        self.v_boost, self.stale_after = v_boost, stale_after
+        # For every light: its position ALONG THE LAP (s, computed once by
+        # projecting its map position onto the lap) plus its latest messages.
+        self.lights = {n: dict(s=path.project(x, y), state=None, time_left=None, stamp=None)
+                       for n, (x, y) in zip(names, pos)}
+
+    # -- inputs (call these from the ROS subscribers) -------------------------
+
+    def update_state(self, name, state, now):
+        """A '/<name>/state' message arrived ('Rd', 'YG', 'Gr' or 'YR')."""
+        self.lights[name]['state'] = state
+        self.lights[name]['stamp'] = now          # remember WHEN, for the stale check
+
+    def update_time_left(self, name, time_left, now):
+        """A '/<name>/time_left' message arrived (seconds until it changes)."""
+        self.lights[name]['time_left'] = float(time_left)
+
+    # -- queries --------------------------------------------------------------
+
+    def fresh(self, name, now):
+        """True if we have both messages of this light and they are recent."""
+        l = self.lights[name]
+        return (l['state'] is not None and l['time_left'] is not None
+                and now - l['stamp'] < self.stale_after)
+
+    def all_fresh(self, now):
+        return all(self.fresh(n, now) for n in self.lights)
+
+    def seen(self, name, now):
+        """(state, time_left) as the car should treat it right now:
+        the real values if fresh, otherwise 'red for a long time'."""
+        if self.fresh(name, now):
+            l = self.lights[name]
+            return l['state'], l['time_left']
+        return self.UNKNOWN
