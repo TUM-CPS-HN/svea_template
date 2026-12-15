@@ -1,0 +1,138 @@
+"""Adaptive Cruise Control (ACC) for the follower car (Tutorial 3).
+
+This file is pure Python + NumPy: NO ROS in here. That is on purpose:
+  * scripts/acc_follower.py  (the ROS node that runs in the simulator / car)
+  * scripts/acc_sim.py       (a fast two-car simulation without ROS)
+  * tests/test_acc.py        (unit tests)
+all call the SAME code from this file, so what we test is what runs.
+
+============================================================================
+WHAT PROBLEM ARE WE SOLVING?
+============================================================================
+Two cars drive the same lap. The LEADER (svea_a) drives normally. The
+FOLLOWER (svea_b) must not drive at a fixed speed; it must choose its speed
+from the situation in front of it, every control step (20 times a second):
+    - far behind the leader  -> drive at a calm "cruise" speed
+    - leader close ahead     -> match its speed and keep a safe gap
+    - gap shrinking quickly  -> slow down early (react to the closing SPEED)
+    - leader stops           -> stop behind it, never touch it
+That is an Adaptive Cruise Control (ACC).
+
+============================================================================
+THE CONTROL LAW (the "constant time-gap" policy, used in real cars too)
+============================================================================
+Symbols (all in metres, seconds, m/s):
+    gap     free road from MY front bumper to the LEADER's rear bumper,
+            measured ALONG THE LAP (so it is also right inside corners)
+    v       my speed,   v_lead   the leader's speed
+    d0      gap we want when both cars stand still   (standstill_gap)
+    h       "time gap": seconds of driving we keep as a buffer (time_headway)
+
+    d_des = d0 + h * v                  desired gap: the faster I go, the
+                                        more room I keep (like the "2-second
+                                        rule" on the motorway)
+    e     = gap - d_des                 gap error: > 0 too far, < 0 too close
+
+    v_acc = v + k_rel * (v_lead - v)    1) match the leader's speed
+              + min(k_gap * e,          2) plus a bit faster if the gap is too
+                    v_close_max)           big (or slower if too small) ...
+                                           ... but never more than
+                                           v_close_max faster: no sprinting
+    v_acc = min(v_acc, cruise)          3) never above the set speed
+
+  Why each piece (this is the "justify your design" part of the tutorial):
+  * (v_lead - v) is how fast the gap changes. If it is negative the gap is
+    closing, and the follower slows down IN PROPORTION to that closing speed
+    - before the gap is actually small. With k_rel = 1 the term simply
+    becomes "drive at the leader's speed".
+  * k_gap * e slowly removes any gap error. Its cap v_close_max makes the
+    follower close a big gap smoothly instead of aggressively.
+  * cruise is the driver's set speed: with no one close ahead, the follower
+    settles at cruise, a safe steady speed.
+  * At steady state: v = v_lead and gap = d0 + h * v_lead (e = 0).
+    With the defaults (d0 = 0.6 m, h = 1 s) and a leader at 0.5 m/s, the
+    follower settles 1.1 m behind the leader's rear bumper.
+
+============================================================================
+SAFETY LAYERS ON TOP (these ALWAYS win over the law above)
+============================================================================
+1. Collision speed limit v_safe. The law above is about comfort; this is
+   about never crashing. v_safe is the fastest speed from which I can still
+   stop at least min_gap behind the leader, assuming the WORST case: the
+   leader slams on the brakes right now, I need `reaction_time` before I
+   start braking, and then I brake with max_decel:
+         my stopping distance        <=  free road + leader's stopping distance
+       v*t_r + v^2/(2*b)             <=  gap - min_gap + v_lead^2/(2*b_lead)
+   Solving that quadratic for v gives v_safe (see safe_speed()).
+2. Traffic lights (Task 3). traffic_rules.TrafficLights can lower the speed
+   further (red ahead) and the spacing law can never push the car through a
+   light that isn't green. If the car is already committed on a light that is
+   about to change, it may speed up to clear it - but never above v_safe.
+3. Leader timeout. If the leader's odometry is older than leader_timeout, we
+   assume it stopped where we saw it last (worst case) and slow down to
+   timeout_velocity (default 0 = stop and wait).
+
+============================================================================
+SMOOTHNESS
+============================================================================
+* SpeedRamp: the speed reference may change by at most max_accel (up) or
+  max_decel (down) per second, so commands never jump. ONLY a hard limit
+  (collision or red light) may brake harder, up to emergency_decel, and only
+  when the normal ramp would be too slow.
+* SpeedPI: the SVEA (and its simulator) only reaches ~80% of the speed you
+  command (sim_svea.py divides by PERC_TO_LLI_COEFF = 1.27). A small PI loop
+  on the MEASURED speed fixes that, exactly like eco_drive.py in Tutorial 2.
+"""
+
+import math                                     # sqrt, inf, nan
+from dataclasses import dataclass, fields       # a neat container for parameters
+from typing import Optional                     # type hint "this may be None"
+
+import numpy as np                              # clip, linspace, min over arrays
+
+# The light rule and the car's size come from the shared traffic_rules module
+# (the same rule the Tutorial 2 eco-drive car uses).
+from custom_svea_examples.traffic_rules import CarSize, TrafficLights
+
+
+# ==========================================================================
+# 1. PARAMETERS
+# ==========================================================================
+# Every number the controller uses lives here, with its unit and meaning.
+# The ROS node declares one rx.Parameter per field (same name), so you can
+# tune everything from the launch file without touching the code - as the
+# tutorial asks ("treat gains and thresholds as tunable rx.Parameters").
+
+@dataclass
+class AccParams:
+    # --- speed limits (already in the starter file) -------------------------
+    cruise_velocity: float = 0.6     # [m/s] set speed: what we drive when nobody is close ahead
+    max_velocity: float = 1.0        # [m/s] absolute top speed, never exceeded
+    max_accel: float = 0.4           # [m/s^2] comfortable speed-up (ramp limit)
+    max_decel: float = 0.8           # [m/s^2] comfortable braking (ramp limit)
+    leader_timeout: float = 1.0      # [s] no leader odometry for this long = leader lost
+
+    # --- the spacing law (our design choices, see the docstring above) -----
+    standstill_gap: float = 0.6      # [m] d0: bumper-to-bumper gap when both cars stand still
+    time_headway: float = 1.0        # [s] h: extra gap per m/s of my own speed
+    k_gap: float = 0.5               # [1/s] how quickly a gap error is removed
+                                     #       (gap settles in ~ (1 + k_gap*h)/k_gap = 3 s)
+    k_rel: float = 1.0               # [-] how strongly we match the leader's speed
+    max_closing_speed: float = 0.3   # [m/s] at most this much faster than the leader when
+                                     #       closing a big gap ("smoothly, not aggressively")
+
+    # --- hard safety (collision limit) --------------------------------------
+    min_gap: float = 0.3             # [m] the car must always be able to stop this far back
+    reaction_time: float = 0.3       # [s] delay before braking starts (odometry + 20 Hz loop + ESC)
+    leader_max_decel: float = 2.0    # [m/s^2] worst-case braking of the leader (the sim's ESC
+                                     #         can brake ~2 m/s^2, see bicycle.py ACCEL_MAX)
+    emergency_decel: float = 2.0     # [m/s^2] harder braking, ONLY to avoid a crash or a red light
+
+    # --- what to do if the leader disappears --------------------------------
+    timeout_velocity: float = 0.0    # [m/s] speed while the leader is lost (0 = stop: safest)
+
+    @classmethod
+    def names(cls):
+        """List of all field names - the ROS node uses it to copy its
+        rx.Parameters into an AccParams in one loop."""
+        return [f.name for f in fields(cls)]
