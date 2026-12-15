@@ -56,7 +56,7 @@ class mpc_lap_follower(rx.Node):
     min_gap_deg = rx.Parameter(6.0)
     cauchy_delta_deg = rx.Parameter(4.0)
     w_gap = rx.Parameter(600.0)
-    leader_timeout = rx.Parameter(1.5)
+    leader_timeout = rx.Parameter(0.5)  # [s] older leader data -> brake to a stop
 
     # Real-hardware feedforward + PI speed controller parameters (used when is_sim=False)
     vel_ff_gain = rx.Parameter(0.62)
@@ -497,7 +497,7 @@ class mpc_lap_follower(rx.Node):
                         phi_now - self.mpc_controller.desired_gap_rad
                     )
                 else:
-                    gap_str = f"stale({age:.1f}s)"
+                    gap_str = f"stale({age:.1f}s), stopping"
 
             full_state = [x, y, yaw, vel, curr_steer]
             steering_cmd, velocity_cmd = self.mpc_controller.compute_control(

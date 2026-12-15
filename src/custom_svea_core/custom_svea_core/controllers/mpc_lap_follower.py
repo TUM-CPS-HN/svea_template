@@ -151,7 +151,8 @@ class MPCLapFollowerController:
         :param traffic_lights: List of dicts {'pos': (lx, ly), 'windows': [(ys_rel, re_rel), ...]}
         :param leader_angles: Optional sequence of length N giving the predicted leader
             polar angle [rad] around (xc, yc) at steps k = 1..N (from the leader's
-            position and velocity). If None, the follower holds safely in place.
+            position and velocity). If None (no fresh leader data), the follower brakes
+            at max deceleration to a stop and waits there.
         :return: (steering_cmd, velocity_cmd)
         """
         state = self.bound_initial_state(state)
@@ -225,7 +226,9 @@ class MPCLapFollowerController:
 
             steering_cmd = float(self._prev_x[4, 1])
             velocity_cmd = float(self._prev_x[3, 1])
-            return steering_cmd, velocity_cmd
+            return steering_cmd, self._stop_without_leader(
+                velocity_cmd, state[3], leader_angles
+            )
 
         except RuntimeError as e:
             status = ""
@@ -258,7 +261,9 @@ class MPCLapFollowerController:
                         f"Follower IPOPT hit {status} ({self._consecutive_failures}/5); "
                         f"using fallback cmd (steer={np.degrees(steering_cmd):.1f} deg, v={velocity_cmd:.2f} m/s)"
                     )
-                return steering_cmd, velocity_cmd
+                return steering_cmd, self._stop_without_leader(
+                    velocity_cmd, state[3], leader_angles
+                )
 
             if self._node is not None:
                 self._node.get_logger().error(f"Follower IPOPT Failed ({status}): {e}")
@@ -266,6 +271,13 @@ class MPCLapFollowerController:
             self._prev_u = None
             self._consecutive_failures = 0
             return 0.0, 0.0
+
+    def _stop_without_leader(self, velocity_cmd, velocity, leader_angles):
+        """Without leader data the gap cost is off and nothing in the objective slows
+        the car, so it would keep its speed. Cap the command to a full-brake ramp."""
+        if leader_angles is not None and len(leader_angles) >= self.N:
+            return velocity_cmd
+        return min(velocity_cmd, max(0.0, velocity + self.min_acceleration * self.dt_val))
 
     def _build_leader_params(self, leader_angles):
         """Convert predicted leader polar angles into unit vectors for target gap and safety cone."""
