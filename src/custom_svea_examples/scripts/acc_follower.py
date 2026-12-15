@@ -124,10 +124,19 @@ class acc_follower(rx.Node):
     def _on_leader_odom(self, msg: Odometry) -> None:
         """Store the leader's position, speed and WHEN we heard from it
         (the "when" is what the leader timeout checks)."""
+        # This subscriber is created BEFORE on_startup runs, and the TF
+        # listener inside LocalizationInterface already spins the node in its
+        # own thread. So the leader's odometry can arrive while on_startup is
+        # still building self.acc. Seen in the ROS sim: an AttributeError
+        # here killed the TF listener's thread. Until the ACC logic exists we
+        # simply drop the message (the next one comes 25 ms later).
+        acc = getattr(self, 'acc', None)
+        if acc is None:
+            return
         x = msg.pose.pose.position.x
         y = msg.pose.pose.position.y
         v = msg.twist.twist.linear.x            # forward speed (body frame)
-        self.acc.on_leader(x, y, v, time.monotonic())
+        acc.on_leader(x, y, v, time.monotonic())
         self._leader_msgs += 1
 
     # ------------------------------------------------------------------
@@ -167,13 +176,13 @@ class acc_follower(rx.Node):
 
         # The ACC logic. It only gets the lights if it must OBEY them (Task 3);
         # in Task 2 we only watch them, to show the follower running reds.
+        self._leader_msgs = 0                     # (before self.acc: the callback above uses both)
         self.acc = AccFollower(self.path, params, car, self.lights if self.obey_lights else None)
         self.speed_pi = SpeedPI()                 # reference -> command (car reaches ~79%)
         self.controller = PurePursuitController() # we only use its steering part
 
         # bookkeeping
         self._have_odom = False                   # wait for our own first odometry
-        self._leader_msgs = 0
         self._last_loop = None
         self._last_status = 0.0
         self._on_red_before = False
