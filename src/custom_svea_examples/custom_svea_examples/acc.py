@@ -330,3 +330,76 @@ class AccFollower:
         smooth lap (Lfc and k are PurePursuitController's defaults)."""
         x, y = self.path.xy(self.s + Lfc + k * max(v, 0.0))
         return float(x), float(y)
+
+    # -- the decision, every control step ---------------------------------------
+
+    def step(self, x, y, v, now, dt):
+        """Decide the speed reference for this step.
+
+        x, y, v   my position [m] and measured speed [m/s]
+        now, dt   clock [s] and time since the last step [s]
+        Returns a dict with 'v_ref' (what to drive) and values worth plotting.
+        """
+        p = self.p
+        self.s = self.path.track(x, y, self.s)      # where am I along the lap?
+
+        # Everything we may want to publish / plot; filled in below.
+        out = dict(gap=math.nan, desired_gap=desired_gap(v, p), v_lead=math.nan,
+                   v_acc=math.nan, v_safe=math.inf, light_mode=None, emergency=False)
+
+        # ---- 1. spacing to the leader (Task 1) --------------------------------
+        if self.leader is None:
+            # Never heard from the leader (e.g. launch order): we don't know
+            # what is in front of us, so drive at the fallback speed (0 = wait).
+            mode, v_acc, v_safe = "waiting for leader", p.timeout_velocity, math.inf
+        else:
+            gap = self.gap()
+            lost = now - self.leader['stamp'] > p.leader_timeout
+            # Leader lost: assume the worst - it stopped where we last saw it.
+            v_lead = 0.0 if lost else self.leader['v']
+            v_safe = safe_speed(gap, v_lead, p)               # hard collision limit
+            if lost:
+                mode, v_acc = "leader lost", min(p.timeout_velocity, p.cruise_velocity)
+            else:
+                v_acc = spacing_speed(gap, v, v_lead, p)      # the ACC law
+                # just for the status display: is the leader shaping our speed?
+                mode = "cruise" if v_acc >= p.cruise_velocity - 1e-9 else "follow"
+            if v_safe < v_acc:
+                mode = "collision limit"                      # safety overrides comfort
+            out.update(gap=gap, v_lead=v_lead, v_acc=v_acc, v_safe=v_safe)
+
+        # Corners: LapPath knows the highest speed per corner (sideways grip).
+        # Look 1 m ahead so we are already slow when the corner starts.
+        s_ahead = self.s + np.linspace(0.0, 1.0, 11)
+        v_corner = float(np.min(self.path.speed_limit(s_ahead)))
+
+        # The speed we would like: the slowest of all limits, within [0, max].
+        target = float(np.clip(min(v_acc, v_safe, v_corner), 0.0, p.max_velocity))
+        hard_cap = v_safe           # limits that may trigger emergency braking
+
+        # ---- 2. traffic lights (Task 3): they WIN over the spacing law --------
+        if self.lights is not None:
+            # TrafficLights.limit() looks at the lights ahead and returns:
+            #   mode "stop"  -> a lower speed so we stop before the stop line
+            #   mode "clear" -> we are committed on a light that will change:
+            #                   drive faster to get off it in time
+            #   mode None    -> lights don't care, speed unchanged
+            v_light, light_mode = self.lights.limit(self.s, v, target, now)
+            if light_mode == "stop":
+                target = v_light                  # lower than the ACC wanted
+                hard_cap = min(hard_cap, v_light) # and may brake hard if needed
+                mode = "stop for light"
+            elif light_mode == "clear":
+                # speed up to clear the light - but NEVER into the leader
+                target = min(v_light, v_safe, p.max_velocity)
+                mode = "clear the light"
+            out['light_mode'] = light_mode
+
+        # ---- 3. smooth it -----------------------------------------------------
+        # Ramp toward the target at max_accel / max_decel; only hard limits
+        # (collision, red light) may brake harder.
+        v_ref, emergency = self.ramp.step(target, dt, hard_cap)
+        if emergency:
+            mode += " (hard braking)"
+        out.update(v_ref=v_ref, target=target, mode=mode, emergency=emergency, s=self.s)
+        return out
