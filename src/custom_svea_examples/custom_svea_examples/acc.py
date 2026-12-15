@@ -262,3 +262,71 @@ class SpeedPI:
                                       -self.i_limit, self.i_limit))
         cmd = v_ref + self.kp * err + self.ki * self.integral
         return float(np.clip(cmd, 0.0, self.max_cmd))       # forward only
+
+
+# ==========================================================================
+# 4. THE FOLLOWER: everything the ROS node decides, without ROS
+# ==========================================================================
+
+class AccFollower:
+    """One follower car driving the lap behind a leader.
+
+    How to use it (this is exactly what scripts/acc_follower.py does):
+        follower = AccFollower(path, params, car, lights_or_None)
+        ...whenever the leader's odometry arrives:
+            follower.on_leader(x_lead, y_lead, v_lead, now)
+        ...every control step:
+            out = follower.step(x, y, v, now, dt)
+            out['v_ref']   -> speed reference (then SpeedPI -> command)
+            follower.steer_target(v) -> point to steer at (pure pursuit)
+    `now` can be any clock in seconds that only moves forward.
+    """
+
+    def __init__(self, path, params: AccParams, car: CarSize = CarSize(),
+                 lights: Optional[TrafficLights] = None):
+        self.path = path                # LapPath: the lap, measured in metres along it
+        self.p = params                 # AccParams
+        self.car = car                  # bumper offsets (both cars are SVEAs: same size)
+        self.lights = lights            # None = ignore lights (Tasks 1 and 2)
+        self.ramp = SpeedRamp(params.max_accel, params.max_decel, params.emergency_decel)
+        self.s = None                   # my position along the lap [m] (keeps growing every lap)
+        self.leader = None              # last leader fix: dict(s=..., v=..., stamp=...)
+
+    # -- input: the leader's odometry -----------------------------------------
+
+    def on_leader(self, x, y, v, now):
+        """Store where the leader is (as a position along the lap), its
+        speed, and WHEN we heard from it (for the timeout)."""
+        prev = self.leader
+        # If the last fix is recent, search near it (fast, and can't jump to
+        # another leg of the lap). If it is old or missing, search the whole lap.
+        recent = prev is not None and now - prev['stamp'] < self.p.leader_timeout
+        s = self.path.track(x, y, prev['s'] if recent else None)
+        self.leader = dict(s=s, v=float(v), stamp=now)
+
+    # -- geometry ---------------------------------------------------------------
+
+    def gap(self):
+        """Free road from my front bumper to the leader's rear bumper [m],
+        measured along the lap. Negative means the cars overlap (a crash).
+
+        Both positions are "centre of the car" positions along the lap.
+        On a closed lap, "how far ahead is the leader" is the distance going
+        FORWARD, i.e. modulo the lap length. The small `margin` handles the
+        one ambiguous case: a leader just BEHIND my centre (overlapping) must
+        give a small negative gap, not "almost a whole lap ahead".
+        """
+        L = self.path.length                    # lap length [m]
+        length = self.car.length                # car length, bumper to bumper [m]
+        margin = length + 0.5
+        centre_dist = (self.leader['s'] - self.s + margin) % L - margin
+        # centre-to-centre minus (my front half + leader's rear half) = bumper gap
+        return centre_dist - length
+
+    def steer_target(self, v, Lfc=0.6, k=0.1):
+        """Point on the lap to steer toward (pure pursuit look-ahead).
+
+        Same idea as eco_drive.py: look Lfc + k*v metres ahead along the
+        smooth lap (Lfc and k are PurePursuitController's defaults)."""
+        x, y = self.path.xy(self.s + Lfc + k * max(v, 0.0))
+        return float(x), float(y)
