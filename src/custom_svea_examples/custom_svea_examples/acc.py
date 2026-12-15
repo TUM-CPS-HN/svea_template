@@ -171,3 +171,23 @@ def spacing_speed(gap, v_ego, v_lead, p: AccParams):
     # Never above the set speed (this is what makes the follower "cruise"
     # when the leader is far ahead or faster than cruise).
     return min(v, p.cruise_velocity)
+
+
+def safe_speed(gap, v_lead, p: AccParams):
+    """Fastest speed from which the follower can still stop min_gap behind
+    the leader, even if the leader brakes as hard as it can right now.
+
+    Solve   v*t_r + v^2/(2b) = room     for v >= 0, where
+            room = gap - min_gap + v_lead^2 / (2*b_lead)
+    (room = the road I may use for stopping: the free gap minus the margin,
+     plus the distance the leader itself still rolls while it brakes).
+    Multiply by 2b:  v^2 + 2b*t_r*v - 2b*room = 0
+    Positive root:   v = b * (-t_r + sqrt(t_r^2 + 2*room/b))
+    """
+    # Distance the leader still travels while braking at its maximum.
+    leader_stop = max(v_lead, 0.0) ** 2 / (2 * p.leader_max_decel)
+    room = gap - p.min_gap + leader_stop
+    if room <= 0:
+        return 0.0                  # already too close: the only safe speed is 0
+    b, tr = p.max_decel, p.reaction_time
+    return b * (-tr + math.sqrt(tr * tr + 2 * room / b))
