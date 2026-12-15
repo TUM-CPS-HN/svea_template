@@ -13,7 +13,7 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from custom_svea_examples.lap_path import LapPath  # noqa: E402
-from custom_svea_examples.traffic_rules import CarSize, TrafficLights  # noqa: E402
+from custom_svea_examples.traffic_rules import CarSize, TrafficLights, stop_speed  # noqa: E402
 
 # A simple 10 m x 10 m square lap, driven counter-clockwise. The bottom edge
 # (y = 0, driving in +x) is a long straight we can put cars and lights on.
@@ -73,7 +73,19 @@ def test_light_ahead_on_a_later_lap():
 def test_red_ahead_caps_speed_near_the_stop_point():
     tl = lights("Rd", 4.0)
     v, mode = tl.limit(S_STOP - 0.1, 0.6, 0.6, now=0.1)
-    assert mode == "stop" and v == pytest.approx((2 * 0.8 * 0.1) ** 0.5, abs=1e-6)
+    # the cap: speed from which the car (0.3 s reaction, then 0.8 m/s^2)
+    # still stops within the 0.1 m left to the stop point
+    assert mode == "stop" and v == pytest.approx(stop_speed(0.1, 0.8, 0.3), abs=1e-6)
+
+
+def test_stop_speed_accounts_for_the_reaction_time():
+    # without reaction time it is the textbook sqrt(2 a d) ...
+    assert stop_speed(0.5, 0.8) == pytest.approx((2 * 0.8 * 0.5) ** 0.5)
+    # ... with it, lower: the car first rolls on before braking
+    v = stop_speed(0.5, 0.8, 0.3)
+    assert v < (2 * 0.8 * 0.5) ** 0.5
+    assert v * 0.3 + v * v / (2 * 0.8) == pytest.approx(0.5)
+    assert stop_speed(-0.1, 0.8, 0.3) == 0.0
 
 
 def test_red_far_away_changes_nothing():

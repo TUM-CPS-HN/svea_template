@@ -94,8 +94,23 @@ def time_to_cover(d, v0, a, vmax):
     return t_acc + (d - d_acc) / vmax
 
 
+def stop_speed(d, decel, reaction_time=0.0):
+    """Fastest speed from which the car still stops within d metres.
+
+    The car first rolls on for `reaction_time` seconds (the speed loop and
+    the ESC need a moment to react), then brakes at `decel`:
+        v * t_r + v^2 / (2 * decel) = d
+        ->  v = decel * (-t_r + sqrt(t_r^2 + 2 d / decel))
+    With t_r = 0 this is the familiar sqrt(2 * decel * d).
+    """
+    if d <= 0:
+        return 0.0
+    tr = reaction_time
+    return decel * (-tr + math.sqrt(tr * tr + 2 * d / decel))
+
+
 def safety_net(s_car, v, v_cmd, lights, cfg, v_boost,
-               guard_distance=6.0, decel=0.8, clear_margin=0.8):
+               guard_distance=6.0, decel=0.8, clear_margin=0.8, reaction_time=0.0):
     """Last check on the speed command, run every control step.
 
     lights: (s_light, state, time_left) for each light, s_light being the next
@@ -110,6 +125,10 @@ def safety_net(s_car, v, v_cmd, lights, cfg, v_boost,
     If it goes on, or is already past the stop point, it must actually get off
     the light before green ends: if the commanded speed is too slow for that,
     it is raised to `v_boost` ("clear").
+
+    reaction_time: seconds the car keeps rolling before it really brakes. The
+    eco-drive car (Tutorial 2) uses 0 because its planner already plans the
+    stop; the Tutorial 3 cars rely on this rule alone, so they use ~0.3 s.
 
     Returns (new v_cmd, mode) with mode None, "stop" or "clear".
     """
@@ -139,9 +158,9 @@ def safety_net(s_car, v, v_cmd, lights, cfg, v_boost,
             t_reach = max(d_stop, 0.0) / max(v, 0.05)            # time to the stop point
             go_ok = g0 <= t_reach and t_clear_fast + clear_margin <= g1
             if not go_ok:
-                # Must stop: the fastest speed from which braking at `decel`
-                # still stops at the stop point is sqrt(2 * decel * distance).
-                c = math.sqrt(2 * decel * max(d_stop, 0.0))
+                # Must stop: never faster than the speed from which we can
+                # still stop at the stop point (see stop_speed()).
+                c = stop_speed(d_stop, decel, reaction_time)
                 cap = c if cap is None else min(cap, c)          # keep the strictest light
             elif d_stop < 1.0 and t_clear_cmd + clear_margin > g1:
                 boost = True        # going: make sure we really clear in time
@@ -181,7 +200,8 @@ class TrafficLights:
     UNKNOWN = ('Rd', 100.0)
 
     def __init__(self, path, names: Sequence[str], positions, car: CarSize,
-                 guard_distance=6.0, decel=0.8, v_boost=1.0, stale_after=1.0):
+                 guard_distance=6.0, decel=0.8, v_boost=1.0, stale_after=1.0,
+                 reaction_time=0.3):
         """
         path            LapPath of the lap the car drives
         names           light names, e.g. ['light_a', 'light_b']; each light
@@ -192,6 +212,8 @@ class TrafficLights:
         decel           [m/s^2] braking used to compute the "stop" speed cap
         v_boost         [m/s] speed to use when the car must clear a light
         stale_after     [s] a light silent for longer than this counts as red
+        reaction_time   [s] the car rolls on this long before it really brakes
+                        (speed loop + ESC lag); makes the stop speed lower
         """
         pos = np.asarray(positions, dtype=float).reshape(-1, 2)   # -> [[x, y], ...]
         if len(pos) != len(names):
@@ -199,6 +221,7 @@ class TrafficLights:
         self.path, self.car = path, car
         self.guard_distance, self.decel = guard_distance, decel
         self.v_boost, self.stale_after = v_boost, stale_after
+        self.reaction_time = reaction_time
         # For every light: its position ALONG THE LAP (s, computed once by
         # projecting its map position onto the lap) plus its latest messages.
         self.lights = {n: dict(s=path.project(x, y), state=None, time_left=None, stamp=None)
@@ -254,7 +277,8 @@ class TrafficLights:
         ahead = [(self.next_occurrence(l['s'], s_car), *self.seen(n, now))
                  for n, l in self.lights.items()]
         return safety_net(s_car, v, v_wanted, ahead, self.car, v_boost=self.v_boost,
-                          guard_distance=self.guard_distance, decel=self.decel)
+                          guard_distance=self.guard_distance, decel=self.decel,
+                          reaction_time=self.reaction_time)
 
     def next_light(self, s_car, now):
         """(name, metres from front bumper to the light, state, time_left) of
