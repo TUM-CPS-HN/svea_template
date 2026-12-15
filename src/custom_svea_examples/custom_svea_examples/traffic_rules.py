@@ -233,3 +233,57 @@ class TrafficLights:
             l = self.lights[name]
             return l['state'], l['time_left']
         return self.UNKNOWN
+
+    def next_occurrence(self, s_light, s_car):
+        """Where the car meets this light next, in the same (unwrapped,
+        ever-growing) units as s_car.
+
+        The car's s keeps growing every lap (e.g. 130 m on lap 3) while the
+        light's s is within the first lap (e.g. 3.6 m). Add whole laps to the
+        light's s until it is ahead of the car's REAR bumper - so a light the
+        car is driving over still counts until the whole car is past it.
+        """
+        L = self.path.length
+        k = math.ceil((s_car - self.car.car_rear + 1e-3 - s_light) / L)   # laps to add
+        return s_light + k * L
+
+    def limit(self, s_car, v, v_wanted, now):
+        """Speed the car may have now, given the speed it wants.
+        Returns (v, mode) with mode None, "stop" or "clear" (see safety_net)."""
+        # (light position ahead, state, time_left) for every light
+        ahead = [(self.next_occurrence(l['s'], s_car), *self.seen(n, now))
+                 for n, l in self.lights.items()]
+        return safety_net(s_car, v, v_wanted, ahead, self.car, v_boost=self.v_boost,
+                          guard_distance=self.guard_distance, decel=self.decel)
+
+    def next_light(self, s_car, now):
+        """(name, metres from front bumper to the light, state, time_left) of
+        the closest light ahead, or None if there are no lights.
+        Only used for the human-readable status message."""
+        best = None
+        for n, l in self.lights.items():
+            d = self.next_occurrence(l['s'], s_car) - s_car - self.car.car_front
+            if best is None or d < best[1]:
+                best = (n, d, *self.seen(n, now))
+        return best
+
+    def on_light(self, s_car):
+        """Lights that some part of the car is on, as [(name, state), ...].
+
+        The car covers [s_car - car_rear, s_car + car_front] along the lap.
+        It is "on" a light if the light's s is inside that stretch."""
+        L = self.path.length
+        out = []
+        for n, l in self.lights.items():
+            d = (s_car - l['s']) % L               # how far the car centre is past the light
+            # past by at most car_rear (rear bumper still before the light) or
+            # before it by at most car_front (front bumper already past it)
+            if d <= self.car.car_rear or d >= L - self.car.car_front:
+                out.append((n, l['state']))
+        return out
+
+    def violations(self, s_car, strict=True):
+        """Lights the car is on while it may not be. strict: anything but
+        green counts; otherwise only red does."""
+        bad = ('Rd', 'YR', 'YG', None) if strict else ('Rd',)
+        return [(n, st) for n, st in self.on_light(s_car) if st in bad]
