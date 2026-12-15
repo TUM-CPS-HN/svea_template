@@ -57,3 +57,26 @@ def green_windows(state: str, time_left: float, until: float = 120.0,
         wins.append((max(0.0, start), start + green_time))
         start += cycle
     return wins
+
+
+# --------------------------------------------------------------------------
+# Speed rule for the lights ahead (the Tutorial 2 "safety net")
+# --------------------------------------------------------------------------
+
+@dataclass
+class CarSize:
+    """What the light rule needs to know about the car.
+
+    Same field names as eco_planner.PlannerConfig, so either can be passed.
+    Bumper offsets from svea.urdf.xacro: front axle 0.19 m and lidar ~0.36 m
+    ahead of base_link, rear axle 0.15 m behind.
+    """
+    v_max: float = 1.0          # [m/s]
+    a_max: float = 0.4          # [m/s^2] gas the rule assumes when clearing a light
+    car_front: float = 0.45     # [m] centre point -> front bumper
+    car_rear: float = 0.25      # [m] centre point -> rear bumper
+    stop_gap: float = 0.20      # [m] stop at least this far before the light
+
+    @property
+    def length(self):
+        return self.car_front + self.car_rear
