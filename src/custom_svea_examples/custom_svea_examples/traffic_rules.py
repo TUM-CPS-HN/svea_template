@@ -178,12 +178,15 @@ def safety_net(s_car, v, v_cmd, lights, cfg, v_boost,
                 can_stop = (room > 0 and
                             v * reaction_time + v * v / (2 * hard_decel) <= room)
                 if state != 'Gr' and can_stop:
-                    # Not on the light yet, and it isn't green: brake hard and
-                    # stop in the little room left, rather than drive through.
+                    # Not on the light yet, and it isn't green: stop RIGHT HERE
+                    # (cap 0 = brake hard), rather than drive through.
                     # (Without this, rolling 5 cm past the stop line at red made
                     # the car "commit" and cross on red.)
-                    c = stop_speed(room, hard_decel, reaction_time)
-                    cap = c if cap is None else min(cap, c)
+                    # Why 0 and not "the speed that still stops in the room
+                    # left"? That small creep speed let a waiting car inch
+                    # forward (sim speed noise + speed loop) until its bumper
+                    # touched the light, just as it showed yellow-green.
+                    cap = 0.0
                 else:
                     # Already on the light (or it is still green but ending):
                     # the only safe thing is to get off it.

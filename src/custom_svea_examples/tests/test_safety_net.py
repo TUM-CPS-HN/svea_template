@@ -67,7 +67,17 @@ def test_rolled_past_the_stop_point_at_red_stops_before_the_light():
     # red: the car can still stop with hard braking, so it must NOT "commit"
     # and drive through the red light
     v_cmd, mode = net(STOP + 0.1, 0.3, 0.6, "Rd", 3.0)
-    assert mode == "stop" and v_cmd < 0.6
+    assert mode == "stop" and v_cmd == 0.0
+
+
+def test_waiting_car_that_crept_past_the_stop_point_does_not_creep_on():
+    # standing 0.1 m past the stop point while the light is yellow-green:
+    # no creeping toward the light at all, wait for green
+    v_cmd, mode = net(STOP + 0.1, 0.0, 0.1, "YG", 1.0)
+    assert v_cmd == 0.0 and mode == "stop"
+    # once it is green it may go
+    v_cmd, mode = net(STOP + 0.1, 0.0, 0.1, "Gr", 5.0)
+    assert v_cmd > 0.0
 
 
 def test_rolled_past_the_stop_point_too_fast_to_stop_clears():
