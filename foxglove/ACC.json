@@ -1,0 +1,322 @@
+{
+ "configById": {
+  "3D!acc": {
+   "layers": {
+    "grid": {
+     "visible": true,
+     "frameLocked": true,
+     "label": "Grid",
+     "instanceId": "grid",
+     "layerId": "foxglove.Grid",
+     "size": 15,
+     "divisions": 15,
+     "lineWidth": 1,
+     "color": "#248eff40",
+     "position": [
+      0,
+      0,
+      0
+     ],
+     "rotation": [
+      0,
+      0,
+      0
+     ],
+     "order": 1
+    }
+   },
+   "cameraState": {
+    "perspective": true,
+    "distance": 32,
+    "phi": 0.5,
+    "thetaOffset": 90,
+    "targetOffset": [
+     8.9,
+     5.8,
+     0
+    ],
+    "target": [
+     0,
+     0,
+     0
+    ],
+    "targetOrientation": [
+     0,
+     0,
+     0,
+     1
+    ],
+    "fovy": 45,
+    "near": 0.5,
+    "far": 5000
+   },
+   "followMode": "follow-none",
+   "followTf": "map",
+   "scene": {
+    "enableStats": false,
+    "meshUpAxis": "y_up",
+    "transforms": {
+     "lineWidth": 0
+    }
+   },
+   "transforms": {
+    "frame:svea_a/base_link": {
+     "visible": true
+    },
+    "frame:svea_b/base_link": {
+     "visible": true
+    }
+   },
+   "topics": {
+    "/map": {
+     "visible": true
+    },
+    "/svea_b/acc_follower/lap_path": {
+     "visible": true,
+     "lineWidth": 0.04,
+     "gradient": [
+      "#9e9e9eff",
+      "#9e9e9eff"
+     ]
+    },
+    "/svea_a/past_path": {
+     "visible": true,
+     "lineWidth": 0.06,
+     "gradient": [
+      "#616161ff",
+      "#616161ff"
+     ]
+    },
+    "/svea_a/traffic_pure_pursuit/car_marker": {
+     "visible": true
+    },
+    "/svea_b/acc_follower/car_marker": {
+     "visible": true
+    },
+    "/light_a/light_marker": {
+     "visible": true
+    },
+    "/light_b/light_marker": {
+     "visible": true
+    },
+    "/light_c/light_marker": {
+     "visible": true
+    },
+    "/light_d/light_marker": {
+     "visible": true
+    },
+    "/svea_a/scan": {
+     "visible": false
+    },
+    "/svea_b/scan": {
+     "visible": false
+    }
+   },
+   "publish": {
+    "type": "point",
+    "poseTopic": "/move_base_simple/goal",
+    "pointTopic": "/clicked_point",
+    "poseEstimateTopic": "/initialpose",
+    "poseEstimateXDeviation": 0.5,
+    "poseEstimateYDeviation": 0.5,
+    "poseEstimateThetaDeviation": 0.26179939
+   },
+   "imageMode": {}
+  },
+  "Plot!accgap": {
+   "paths": [
+    {
+     "value": "/svea_b/acc_follower/gap.data",
+     "enabled": true,
+     "timestampMethod": "receiveTime",
+     "label": "gap to leader"
+    },
+    {
+     "value": "/svea_b/acc_follower/desired_gap.data",
+     "enabled": true,
+     "timestampMethod": "receiveTime",
+     "label": "desired gap d0 + h v"
+    }
+   ],
+   "minYValue": 0,
+   "maxYValue": 4,
+   "showXAxisLabels": true,
+   "showYAxisLabels": true,
+   "showLegend": true,
+   "legendDisplay": "top",
+   "showPlotValuesInLegend": true,
+   "isSynced": true,
+   "xAxisVal": "timestamp",
+   "followingViewWidth": 40,
+   "foxglovePanelTitle": "Gap [m]"
+  },
+  "Plot!accspeed": {
+   "paths": [
+    {
+     "value": "/svea_b/acc_follower/v_leader.data",
+     "enabled": true,
+     "timestampMethod": "receiveTime",
+     "label": "leader (as the follower sees it)"
+    },
+    {
+     "value": "/svea_b/acc_follower/v_actual.data",
+     "enabled": true,
+     "timestampMethod": "receiveTime",
+     "label": "follower"
+    },
+    {
+     "value": "/svea_b/acc_follower/v_ref.data",
+     "enabled": false,
+     "timestampMethod": "receiveTime",
+     "label": "follower reference"
+    },
+    {
+     "value": "/svea_b/acc_follower/v_cmd.data",
+     "enabled": false,
+     "timestampMethod": "receiveTime",
+     "label": "follower command"
+    }
+   ],
+   "minYValue": 0,
+   "maxYValue": 1.2,
+   "showXAxisLabels": true,
+   "showYAxisLabels": true,
+   "showLegend": true,
+   "legendDisplay": "top",
+   "showPlotValuesInLegend": true,
+   "isSynced": true,
+   "xAxisVal": "timestamp",
+   "followingViewWidth": 40,
+   "foxglovePanelTitle": "Speed [m/s]"
+  },
+  "Indicator!accfollower": {
+   "path": "/svea_b/acc_follower/on_red.data",
+   "style": "background",
+   "fallbackColor": "#2e7d32",
+   "fallbackLabel": "Follower: not on a non-green light",
+   "rules": [
+    {
+     "operator": "=",
+     "rawValue": "true",
+     "color": "#d32f2f",
+     "label": "Follower IS ON A LIGHT THAT IS NOT GREEN"
+    }
+   ],
+   "foxglovePanelTitle": "Follower safety"
+  },
+  "Indicator!accleader": {
+   "path": "/svea_a/traffic_pure_pursuit/on_red.data",
+   "style": "background",
+   "fallbackColor": "#2e7d32",
+   "fallbackLabel": "Leader: not on a non-green light",
+   "rules": [
+    {
+     "operator": "=",
+     "rawValue": "true",
+     "color": "#d32f2f",
+     "label": "Leader IS ON A LIGHT THAT IS NOT GREEN"
+    }
+   ],
+   "foxglovePanelTitle": "Leader safety"
+  },
+  "RawMessages!accfstatus": {
+   "diffEnabled": false,
+   "diffMethod": "custom",
+   "diffTopicPath": "",
+   "showFullMessageForDiff": false,
+   "topicPath": "/svea_b/acc_follower/status.data",
+   "foxglovePanelTitle": "Follower: what decides its speed"
+  },
+  "RawMessages!acclstatus": {
+   "diffEnabled": false,
+   "diffMethod": "custom",
+   "diffTopicPath": "",
+   "showFullMessageForDiff": false,
+   "topicPath": "/svea_a/traffic_pure_pursuit/status.data",
+   "foxglovePanelTitle": "Leader (tasks 2 and 3)"
+  },
+  "RawMessages!acclighta": {
+   "diffEnabled": false,
+   "diffMethod": "custom",
+   "diffTopicPath": "",
+   "showFullMessageForDiff": false,
+   "topicPath": "/light_a/state.data",
+   "foxglovePanelTitle": "light_a"
+  },
+  "RawMessages!acclightb": {
+   "diffEnabled": false,
+   "diffMethod": "custom",
+   "diffTopicPath": "",
+   "showFullMessageForDiff": false,
+   "topicPath": "/light_b/state.data",
+   "foxglovePanelTitle": "light_b"
+  },
+  "RawMessages!acclightc": {
+   "diffEnabled": false,
+   "diffMethod": "custom",
+   "diffTopicPath": "",
+   "showFullMessageForDiff": false,
+   "topicPath": "/light_c/state.data",
+   "foxglovePanelTitle": "light_c"
+  },
+  "RawMessages!acclightd": {
+   "diffEnabled": false,
+   "diffMethod": "custom",
+   "diffTopicPath": "",
+   "showFullMessageForDiff": false,
+   "topicPath": "/light_d/state.data",
+   "foxglovePanelTitle": "light_d"
+  }
+ },
+ "globalVariables": {},
+ "userNodes": {},
+ "playbackConfig": {
+  "speed": 1
+ },
+ "layout": {
+  "direction": "row",
+  "first": "3D!acc",
+  "splitPercentage": 55,
+  "second": {
+   "direction": "column",
+   "splitPercentage": 30,
+   "first": "Plot!accgap",
+   "second": {
+    "direction": "column",
+    "splitPercentage": 40,
+    "first": "Plot!accspeed",
+    "second": {
+     "direction": "column",
+     "splitPercentage": 25,
+     "first": {
+      "direction": "row",
+      "first": "Indicator!accfollower",
+      "second": "Indicator!accleader"
+     },
+     "second": {
+      "direction": "column",
+      "splitPercentage": 55,
+      "first": {
+       "direction": "column",
+       "first": "RawMessages!accfstatus",
+       "second": "RawMessages!acclstatus"
+      },
+      "second": {
+       "direction": "row",
+       "first": {
+        "direction": "row",
+        "first": "RawMessages!acclighta",
+        "second": "RawMessages!acclightb"
+       },
+       "second": {
+        "direction": "row",
+        "first": "RawMessages!acclightc",
+        "second": "RawMessages!acclightd"
+       }
+      }
+     }
+    }
+   }
+  }
+ }
+}
