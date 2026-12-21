@@ -2,12 +2,22 @@
 Author: Frank Jiang, Tobias Bolin
 """
 from math import pi, isnan
+import time
 from typing import Optional
 
-from rclpy.qos import QoSProfile
+from rclpy.qos import QoSProfile, QoSDurabilityPolicy, QoSReliabilityPolicy, QoSHistoryPolicy
 from enum import IntEnum
 from .. import rosonic as rx
 from mavros_msgs.msg import ManualControl
+from nav_msgs.msg import Odometry
+
+
+_ODOM_QOS = QoSProfile(
+    reliability=QoSReliabilityPolicy.RELIABLE,
+    durability=QoSDurabilityPolicy.VOLATILE,
+    history=QoSHistoryPolicy.KEEP_LAST,
+    depth=1,
+)
 
 
 class Controls(IntEnum):
@@ -47,6 +57,14 @@ class ActuationInterface(rx.Field):
 
     actuation = rx.namespace(
         control_top = rx.Parameter('mavros/manual_control/send'),
+        odom_top = rx.Parameter('odometry/local'),
+        closed_loop_speed = rx.Parameter(False),
+        invert_velocity = rx.Parameter(False),
+        vel_ff_gain = rx.Parameter(0.62),
+        vel_kp = rx.Parameter(0.40),
+        vel_ki = rx.Parameter(0.80),
+        vel_int_limit = rx.Parameter(0.25),
+        odom_timeout = rx.Parameter(0.5),
     )
 
     control_pub = rx.Publisher(ManualControl, actuation.control_top)
@@ -62,13 +80,107 @@ class ActuationInterface(rx.Field):
         self.xtr1_percent = 0.0
         self.xtr2_percent = 0.0
 
+        # Closed-loop Feedforward + PI velocity control state
+        self._closed_loop_override = None
+        self._invert_velocity_override = None
+        self._target_velocity = 0.0
+        self._vel_err_int = 0.0
+        self._meas_velocity = 0.0
+        self._last_odom_time = None
+        self.last_cmd_vel = 0.0
+
     def on_startup(self):
         self.node.get_logger().info("Starting Actuation Interface Node...")
         self.node.create_timer(1/self.rate, self.loop)
         self.node.get_logger().info("Actuation Interface is ready.")
 
+    @rx.Subscriber(Odometry, actuation.odom_top, qos_profile=_ODOM_QOS)
+    def _odom_cb(self, msg: Odometry):
+        self._meas_velocity = float(msg.twist.twist.linear.x)
+        self._last_odom_time = time.monotonic()
+
+    def configure_speed_controller(
+        self,
+        enabled: Optional[bool] = None,
+        invert_velocity: Optional[bool] = None,
+    ):
+        """Enable/disable closed-loop FF+PI speed control and hardware velocity inversion."""
+        if enabled is not None:
+            self._closed_loop_override = bool(enabled)
+            if not self._closed_loop_override:
+                self._vel_err_int = 0.0
+        if invert_velocity is not None:
+            self._invert_velocity_override = bool(invert_velocity)
+
+    def reset_speed_integrator(self):
+        """Clear the PI speed integrator (e.g. on E-stop or mode change)."""
+        self._vel_err_int = 0.0
+
+    @property
+    def _use_closed_loop(self) -> bool:
+        if self.acceleration:
+            return False
+        if self._closed_loop_override is not None:
+            return self._closed_loop_override
+        return bool(self.actuation.closed_loop_speed)
+
+    @property
+    def _invert_vel(self) -> bool:
+        if self._invert_velocity_override is not None:
+            return self._invert_velocity_override
+        return bool(self.actuation.invert_velocity)
+
+    def _compute_closed_loop_velocity(self) -> float:
+        """Signed Feedforward + PI velocity controller with anti-windup and odom staleness fallback."""
+        v_target = self._target_velocity
+        if abs(v_target) <= 0.02:
+            self._vel_err_int = 0.0
+            self.last_cmd_vel = 0.0
+            return 0.0
+
+        now = time.monotonic()
+        odom_fresh = (
+            self._last_odom_time is not None
+            and (now - self._last_odom_time) <= float(self.actuation.odom_timeout)
+        )
+        ff_gain = float(self.actuation.vel_ff_gain)
+
+        if not odom_fresh:
+            self._vel_err_int = 0.0
+            cmd_vel = ff_gain * v_target
+            self.node.get_logger().warning(
+                "ActuationInterface: odometry stale, falling back to open-loop feedforward.",
+                throttle_duration_sec=2.0,
+            )
+        else:
+            dt = 1.0 / self.rate
+            err = v_target - self._meas_velocity
+            int_lim = float(self.actuation.vel_int_limit)
+            self._vel_err_int = max(
+                -int_lim, min(int_lim, self._vel_err_int + err * dt)
+            )
+            cmd_vel = (
+                ff_gain * v_target
+                + float(self.actuation.vel_kp) * err
+                + float(self.actuation.vel_ki) * self._vel_err_int
+            )
+
+        # Keep commanded direction consistent with v_target (supports both forward & reverse)
+        if v_target > 0.0:
+            cmd_vel = max(0.0, min(self.max_speed, cmd_vel))
+        else:
+            cmd_vel = max(-self.max_speed, min(0.0, cmd_vel))
+
+        self.last_cmd_vel = cmd_vel
+        return cmd_vel
+
     def loop(self):
         """Main loop to publish ManualControl messages."""
+        if self._use_closed_loop:
+            cmd_vel = self._compute_closed_loop_velocity()
+            vel_pct = self._speed_clip(self._speed_to_percent(cmd_vel))
+            self.velocity_percent = -vel_pct if self._invert_vel else vel_pct
+
         msg = ManualControl()
         
         # Map steering percent to y channel [-1000, 1000]
@@ -110,10 +222,20 @@ class ActuationInterface(rx.Field):
         
         if vel_or_acc is not None and not isnan(vel_or_acc):
             if self.acceleration:
-                self.__send_acceleration(vel_or_acc)                            
+                self.__send_acceleration(vel_or_acc)
+            elif self._use_closed_loop:
+                self._target_velocity = float(vel_or_acc)
+                if abs(self._target_velocity) <= 0.02:
+                    # Immediate reset on stop / E-stop so there is no windup or lag
+                    self._vel_err_int = 0.0
+                    self.last_cmd_vel = 0.0
+                    self.__send_velocity(0.0)
             else:
-                vel_percent = self._speed_to_percent(vel_or_acc) 
+                self.last_cmd_vel = float(vel_or_acc)
+                vel_percent = self._speed_to_percent(vel_or_acc)
                 vel_percent = self._speed_clip(vel_percent)
+                if self._invert_vel:
+                    vel_percent = -vel_percent
                 self.__send_velocity(vel_percent)
     
     def __send_steering(self, steering):
