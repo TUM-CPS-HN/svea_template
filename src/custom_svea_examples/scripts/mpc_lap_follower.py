@@ -58,12 +58,6 @@ class mpc_lap_follower(rx.Node):
     w_gap = rx.Parameter(600.0)
     leader_timeout = rx.Parameter(1.5)
 
-    # Real-hardware feedforward + PI speed controller parameters (used when is_sim=False)
-    vel_ff_gain = rx.Parameter(0.62)
-    vel_kp = rx.Parameter(0.40)
-    vel_ki = rx.Parameter(0.80)
-    vel_int_limit = rx.Parameter(0.25)
-
     # Interfaces
     actuation = ActuationInterface()
     localizer = LocalizationInterface()
@@ -111,8 +105,12 @@ class mpc_lap_follower(rx.Node):
         # Shared control targets between MPC worker thread and 20 Hz control loop
         self.target_steering = 0.0
         self.target_velocity = 0.0
-        self.last_cmd_vel = 0.0
-        self.vel_err_int = 0.0
+
+        # Enable closed-loop FF+PI speed control and hardware velocity sign inversion on real car
+        self.actuation.configure_speed_controller(
+            enabled=not self.is_sim,
+            invert_velocity=not self.is_sim,
+        )
         self._start_time_sec = self.get_clock().now().nanoseconds / 1e9
 
         # Subscribe to leader odometry (position + forward velocity)
@@ -332,8 +330,6 @@ class mpc_lap_follower(rx.Node):
                 self.safety_lock = True
                 self.target_steering = 0.0
                 self.target_velocity = 0.0
-                self.vel_err_int = 0.0
-                self.last_cmd_vel = 0.0
             self.actuation.send_control(0.0, 0.0)
 
         marker = Marker()
@@ -387,12 +383,10 @@ class mpc_lap_follower(rx.Node):
         self.target_gap_pub.publish(marker)
 
     def control_loop(self):
-        """20 Hz low-level actuation loop."""
+        """20 Hz low-level actuation loop (closed-loop FF+PI speed control runs in ActuationInterface)."""
         if not self._odom_ready.is_set():
             self.actuation.send_control(0.0, 0.0)
             return
-
-        _, _, _, vel = self.localizer.get_state()
 
         with self._lock:
             locked = self.safety_lock
@@ -400,42 +394,10 @@ class mpc_lap_follower(rx.Node):
             v_target = self.target_velocity
 
         if locked:
-            with self._lock:
-                self.vel_err_int = 0.0
-                self.last_cmd_vel = 0.0
             self.actuation.send_control(0.0, 0.0)
             return
 
-        if self.is_sim:
-            with self._lock:
-                self.last_cmd_vel = v_target
-            self.actuation.send_control(steer_cmd, v_target)
-            return
-
-        # Real-hardware closed-loop Feedforward + PI velocity controller
-        if v_target <= 0.02:
-            with self._lock:
-                self.vel_err_int = 0.0
-                self.last_cmd_vel = 0.0
-            self.actuation.send_control(steer_cmd, 0.0)
-            return
-
-        v_meas = max(0.0, float(vel))
-        err = v_target - v_meas
-        with self._lock:
-            int_lim = float(self.vel_int_limit)
-            self.vel_err_int = float(
-                np.clip(self.vel_err_int + err * self.CTRL_DELTA_TIME, -int_lim, int_lim)
-            )
-            cmd_vel = (
-                float(self.vel_ff_gain) * v_target
-                + float(self.vel_kp) * err
-                + float(self.vel_ki) * self.vel_err_int
-            )
-            cmd_vel = float(np.clip(cmd_vel, 0.0, float(self.max_velocity)))
-            self.last_cmd_vel = cmd_vel
-
-        self.actuation.send_control(steer_cmd, -1.0 * cmd_vel)
+        self.actuation.send_control(steer_cmd, v_target)
 
     def _mpc_worker(self):
         """Dedicated background thread running follower IPOPT solves."""

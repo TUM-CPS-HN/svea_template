@@ -90,9 +90,6 @@ def main(
             },
         )
 
-    if use_foxglove:
-        bl.include("foxglove_bridge", "foxglove_bridge_launch.xml")
-
     # Compute exact on-track starting poses for leader (svea_a) and follower (svea_b)
     lead_x, lead_y, lead_yaw = angle_deg_to_lap_pose(leader_start_angle_deg)
     fol_x, fol_y, fol_yaw = angle_deg_to_lap_pose(
@@ -108,6 +105,7 @@ def main(
         is_sim=True,
         is_indoor=True,
         use_map=True,
+        use_foxglove=use_foxglove,
         map_name=MAP_NAME,
         initial_pose_x=lead_x,
         initial_pose_y=lead_y,

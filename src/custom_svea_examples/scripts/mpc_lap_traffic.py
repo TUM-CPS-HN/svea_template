@@ -50,13 +50,6 @@ class mpc_lap_traffic(rx.Node):
         evaluate=parse_traffic_lights,
     )
 
-    # Real-hardware feedforward + PI speed controller parameters (used when is_sim=False)
-    # Calibrated from run.log where 1.00 m/s open-loop cmd drove svea3 at ~1.33 m/s (1/1.33 ≈ 0.75)
-    vel_ff_gain = rx.Parameter(0.62)
-    vel_kp = rx.Parameter(0.40)
-    vel_ki = rx.Parameter(0.80)
-    vel_int_limit = rx.Parameter(0.25)
-
     # Interfaces
     actuation = ActuationInterface()
     localizer = LocalizationInterface()
@@ -93,9 +86,13 @@ class mpc_lap_traffic(rx.Node):
         # Shared control targets between MPC worker thread and 20 Hz low-level control loop
         self.target_steering = 0.0
         self.target_velocity = 0.0
-        self.last_cmd_vel = 0.0
-        self.vel_err_int = 0.0
         self._start_time_sec = self.get_clock().now().nanoseconds / 1e9
+
+        # Enable closed-loop FF+PI speed control and hardware velocity sign inversion on real car
+        self.actuation.configure_speed_controller(
+            enabled=not self.is_sim,
+            invert_velocity=not self.is_sim,
+        )
 
         # Subscribe to each traffic light's state and remaining phase time
         self._light_subs = []
@@ -266,8 +263,6 @@ class mpc_lap_traffic(rx.Node):
                 self.safety_lock = True
                 self.target_steering = 0.0
                 self.target_velocity = 0.0
-                self.vel_err_int = 0.0
-                self.last_cmd_vel = 0.0
             # Immediately zero actuation without waiting for any timer
             self.actuation.send_control(0.0, 0.0)
 
@@ -322,12 +317,10 @@ class mpc_lap_traffic(rx.Node):
         self.lap_ref_pub.publish(msg)
 
     def control_loop(self):
-        """20 Hz low-level actuation loop with PI velocity control on real hardware."""
+        """20 Hz low-level actuation loop (closed-loop FF+PI speed control runs in ActuationInterface)."""
         if not self._odom_ready.is_set():
             self.actuation.send_control(0.0, 0.0)
             return
-
-        _, _, _, vel = self.localizer.get_state()
 
         with self._lock:
             locked = self.safety_lock
@@ -335,42 +328,10 @@ class mpc_lap_traffic(rx.Node):
             v_target = self.target_velocity
 
         if locked:
-            with self._lock:
-                self.vel_err_int = 0.0
-                self.last_cmd_vel = 0.0
             self.actuation.send_control(0.0, 0.0)
             return
 
-        if self.is_sim:
-            with self._lock:
-                self.last_cmd_vel = v_target
-            self.actuation.send_control(steer_cmd, v_target)
-            return
-
-        # Real-hardware closed-loop Feedforward + PI velocity controller
-        if v_target <= 0.02:
-            with self._lock:
-                self.vel_err_int = 0.0
-                self.last_cmd_vel = 0.0
-            self.actuation.send_control(steer_cmd, 0.0)
-            return
-
-        v_meas = max(0.0, float(vel))
-        err = v_target - v_meas
-        with self._lock:
-            int_lim = float(self.vel_int_limit)
-            self.vel_err_int = float(
-                np.clip(self.vel_err_int + err * self.CTRL_DELTA_TIME, -int_lim, int_lim)
-            )
-            cmd_vel = (
-                float(self.vel_ff_gain) * v_target
-                + float(self.vel_kp) * err
-                + float(self.vel_ki) * self.vel_err_int
-            )
-            cmd_vel = float(np.clip(cmd_vel, 0.0, float(self.max_velocity)))
-            self.last_cmd_vel = cmd_vel
-
-        self.actuation.send_control(steer_cmd, -1.0 * cmd_vel)
+        self.actuation.send_control(steer_cmd, v_target)
 
     def _mpc_worker(self):
         """Dedicated background thread running IPOPT so ROS callbacks are never blocked."""
@@ -414,7 +375,7 @@ class mpc_lap_traffic(rx.Node):
                 if not self.safety_lock:
                     self.target_steering = steering_cmd
                     self.target_velocity = velocity_cmd
-                pwm_vel = self.last_cmd_vel
+            pwm_vel = self.actuation.last_cmd_vel
 
             optimal_states = self.mpc_controller.get_optimal_states()
             if optimal_states is not None:
